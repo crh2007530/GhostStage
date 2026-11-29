@@ -1,0 +1,16 @@
+bin/
+obj/
+dist/
+dist_*/
+.vs/
+*.user
+*.suo
+Tests/*.png
+*.log
+logs/
+CREW_CHAT.md
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk

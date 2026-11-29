@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>GhostStage System 1 - 水果忍者零抢鼠标实战</title>
+<style>
+  body { margin: 0; background: #1e222b; overflow: hidden; font-family: "Microsoft YaHei UI", sans-serif; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c" width="960" height="600"></canvas>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+const colors = ['#ff3b30', '#ff9500', '#34c759', '#ffcc00', '#ff2d55'];
+const items = [];
+const splashes = [];
+window.stats = { spawnedFruits: 0, slicedFruits: 0, spawnedBombs: 0, hitBombs: 0, slices: 0 };
+
+let mouseDown = false;
+let lastPt = null;
+const trail = [];
+
+function spawnWave() {
+  for (let i = 0; i < 2; i++) {
+    items.push({
+      x: 160 + Math.random() * 640,
+      y: 580,
+      vx: (Math.random() - 0.5) * 3.6,
+      vy: -(11.5 + Math.random() * 3.5),
+      r: 34,
+      color: colors[Math.floor(Math.random() * colors.length)],
+      isBomb: false,
+      alive: true
+    });
+    window.stats.spawnedFruits++;
+  }
+  if (Math.random() < 0.7) {
+    items.push({
+      x: 130 + Math.random() * 700,
+      y: 580,
+      vx: (Math.random() - 0.5) * 2.2,
+      vy: -(10.5 + Math.random() * 2.5),
+      r: 32,
+      color: '#111114',
+      isBomb: true,
+      alive: true
+    });
+    window.stats.spawnedBombs++;
+  }
+}
+
+function segmentCircleHit(x1, y1, x2, y2, cx, cy, r) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 === 0 ? 0 : ((cx - x1) * dx + (cy - y1) * dy) / len2;
+  t = Math.max(0, Math.min(1, t));
+  const px = x1 + t * dx, py = y1 + t * dy;
+  const dist2 = (cx - px) * (cx - px) + (cy - py) * (cy - py);
+  return dist2 <= (r + 8) * (r + 8);
+}
+
+canvas.addEventListener('mousedown', (e) => {
+  mouseDown = true;
+  lastPt = { x: e.offsetX, y: e.offsetY };
+  trail.push({ x: e.offsetX, y: e.offsetY, life: 14 });
+});
+
+canvas.addEventListener('mousemove', (e) => {
+  if (!mouseDown || !lastPt) return;
+  const x2 = e.offsetX, y2 = e.offsetY;
+  trail.push({ x: x2, y: y2, life: 14 });
+  for (const it of items) {
+    if (!it.alive) continue;
+    if (segmentCircleHit(lastPt.x, lastPt.y, x2, y2, it.x, it.y, it.r)) {
+      it.alive = false;
+      splashes.push({ x: it.x, y: it.y, color: it.isBomb ? '#ff0000' : it.color, life: 18 });
+      if (it.isBomb) window.stats.hitBombs++;
+      else window.stats.slicedFruits++;
+    }
+  }
+  lastPt = { x: x2, y: y2 };
+});
+
+canvas.addEventListener('mouseup', () => {
+  if (mouseDown) window.stats.slices++;
+  mouseDown = false;
+  lastPt = null;
+});
+
+function tick() {
+  ctx.fillStyle = '#1e222b';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Subtle top HUD (low saturation so reflex engine ignores it)
+  ctx.fillStyle = '#2a2f3a';
+  ctx.fillRect(0, 0, canvas.width, 46);
+  ctx.fillStyle = '#d0d5dd';
+  ctx.font = 'bold 16px "Microsoft YaHei UI", sans-serif';
+  ctx.fillText(
+    `GhostStage System 1 自动切水果中 (0 抢鼠标)   |   已斩水果: ${window.stats.slicedFruits}/${window.stats.spawnedFruits}   |   误触炸弹: ${window.stats.hitBombs}   |   挥刀: ${window.stats.slices}`,
+    18, 29
+  );
+
+  for (const it of items) {
+    if (!it.alive) continue;
+    it.x += it.vx;
+    it.y += it.vy;
+    it.vy += 0.23;
+    if (it.y > 640) { it.alive = false; continue; }
+
+    ctx.beginPath();
+    ctx.arc(it.x, it.y, it.r, 0, Math.PI * 2);
+    ctx.fillStyle = it.color;
+    ctx.fill();
+    if (it.isBomb) {
+      ctx.strokeStyle = '#555';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.fillStyle = '#888';
+      ctx.font = 'bold 14px sans-serif';
+      ctx.fillText('BOMB', it.x - 20, it.y + 5);
+    }
+  }
+
+  for (let i = splashes.length - 1; i >= 0; i--) {
+    const sp = splashes[i];
+    ctx.globalAlpha = sp.life / 18;
+    ctx.beginPath();
+    ctx.arc(sp.x, sp.y, 44 - sp.life, 0, Math.PI * 2);
+    ctx.strokeStyle = sp.color;
+    ctx.lineWidth = 4;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    sp.life--;
+    if (sp.life <= 0) splashes.splice(i, 1);
+  }
+
+  for (let i = trail.length - 1; i >= 0; i--) {
+    trail[i].life--;
+    if (trail[i].life <= 0) trail.splice(i, 1);
+  }
+  if (trail.length > 1) {
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(trail[0].x, trail[0].y);
+    for (let i = 1; i < trail.length; i++) ctx.lineTo(trail[i].x, trail[i].y);
+    ctx.stroke();
+  }
+
+  requestAnimationFrame(tick);
+}
+
+spawnWave();
+setInterval(spawnWave, 950);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

@@ -1,0 +1,63 @@
+name: GhostStage Windows CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-verify:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Publish Single-File Release (TreatWarningsAsErrors)
+        run: |
+          dotnet publish GhostStage.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:TreatWarningsAsErrors=true -o dist
+
+      - name: Run Headless Security & Verifier CI Checks
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "dist/GhostStage.exe"
+          $p = Start-Process $exe -ArgumentList "--port","18945","--no-pip" -PassThru
+          try {
+            Start-Sleep -Seconds 3
+            $base = "http://127.0.0.1:18945"
+            $h = Invoke-RestMethod "$base/health"
+            if ($h.status -ne "ok" -or -not $h.authRequired) { throw "Health/Auth check failed" }
+
+            $got401 = $false
+            try { Invoke-RestMethod "$base/windows" | Out-Null } catch { if ($_.Exception.Response.StatusCode.value__ -eq 401) { $got401 = $true } }
+            if (-not $got401) { throw "Unauthenticated /windows did not return 401" }
+
+            $got403 = $false
+            try { Invoke-RestMethod "$base/health" -Headers @{ Origin="https://evil.example.com" } | Out-Null } catch { if ($_.Exception.Response.StatusCode.value__ -eq 403) { $got403 = $true } }
+            if (-not $got403) { throw "Cross-origin request did not return 403" }
+
+            $token = (Get-Content (Join-Path $env:LOCALAPPDATA "GhostStage/auth.token") -Raw).Trim()
+            $hdr = @{ Authorization = "Bearer $token" }
+            $fakePdf = Join-Path $env:TEMP "ci_forged.pdf"
+            [IO.File]::WriteAllText($fakePdf, ("%PDF-1.4`n% /Type /Page stream endstream`n" + (" " * 1200) + "`n%%EOF"))
+            $forgedRejected = $false
+            try { Invoke-RestMethod "$base/verify/pdf" -Method Post -Headers $hdr -ContentType "application/json" -Body (@{ filePath=$fakePdf } | ConvertTo-Json) | Out-Null }
+            catch { if ($_.Exception.Response.StatusCode.value__ -eq 400) { $forgedRejected = $true } }
+            if (-not $forgedRejected) { throw "Forged comment PDF was not rejected" }
+
+            $null = Invoke-RestMethod "$base/panic" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"action":"stop"}'
+            $got423 = $false
+            try { Invoke-RestMethod "$base/pipeline" -Method Post -Headers $hdr -ContentType "application/json" -Body '{}' | Out-Null }
+            catch { if ($_.Exception.Response.StatusCode.value__ -eq 423) { $got423 = $true } }
+            if (-not $got423) { throw "Panic Stop did not return 423" }
+
+            Write-Host "ALL GITHUB ACTIONS CI CHECKS PASSED!" -ForegroundColor Green
+          } finally {
+            if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+          }

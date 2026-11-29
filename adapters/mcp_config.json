@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ghoststage": {
+      "command": "E:/gemine output/GhostStage/dist/GhostStage.exe",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
