@@ -31,6 +31,8 @@ internal sealed class MobileRemoteServer : IDisposable
     private readonly int _port;
     private readonly Func<JsonElement, Task<PipelineReceipt>>? _runPipeline;
     private readonly SemaphoreSlim _connLimiter = new(16, 16);
+    private readonly SemaphoreSlim _tunnelLaunchGate = new(1, 1);
+    private readonly SemaphoreSlim _beaconPublishGate = new(1, 1);
 
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -96,7 +98,13 @@ internal sealed class MobileRemoteServer : IDisposable
 
     public int Port => _port;
     public bool IsRunning => _listener is not null;
-    public bool IsPublicTunnelRunning => _tunnelProc is not null && !_tunnelProc.HasExited && !string.IsNullOrEmpty(_publicHttpsUrl);
+    public bool IsPublicTunnelRunning => !string.IsNullOrEmpty(_publicHttpsUrl) && IsTunnelProcessRunning(_tunnelProc);
+
+    private static bool IsTunnelProcessRunning(Process? process)
+    {
+        try { return process is not null && !process.HasExited; }
+        catch (InvalidOperationException) { return false; }
+    }
     public string BoundIp => _boundIp;
 
     public string GetMobileUrl(bool includeToken = true)
@@ -120,13 +128,21 @@ internal sealed class MobileRemoteServer : IDisposable
 
     public async Task<(bool ok, string urlOrError)> StartPublicTunnelAsync()
     {
+        await _tunnelLaunchGate.WaitAsync();
+        try { return await StartPublicTunnelCoreAsync(); }
+        finally { _tunnelLaunchGate.Release(); }
+    }
+
+    private async Task<(bool ok, string urlOrError)> StartPublicTunnelCoreAsync()
+    {
         // Start dual-route listener (LAN Wi-Fi <5ms + localhost tunnel) with persistent mobile token
         if (!IsRunning && !Start(bindIpOverride: null, persistentToken: true))
             return (false, "无法启动本地手机服务端口。");
 
         _beaconTopic = LoadOrCreateBeaconTopic();
 
-        if (IsPublicTunnelRunning && await IsPublicUrlHealthyAsync())
+        var ct = _cts!.Token;
+        if (IsPublicTunnelRunning && await IsPublicUrlHealthyAsync(_publicHttpsUrl, ct))
         {
             _ = PublishBeaconAsync();
             return (true, GetPublicHttpsUrl(includeToken: true));
@@ -134,51 +150,57 @@ internal sealed class MobileRemoteServer : IDisposable
 
         if (_tunnelProc is null) KillOrphanTunnels();
 
-        var (ok, urlOrErr) = await LaunchBestPublicTunnelAsync();
+        var (ok, urlOrErr) = await LaunchBestPublicTunnelAsync(ct);
         if (!ok)
+        {
+            if (!ct.IsCancellationRequested && IsAutoStartEnabled()) StartTunnelWatchdog();
             return (false, urlOrErr);
+        }
 
-        _publicHttpsUrl = urlOrErr;
         SetAutoStartEnabled(true);
         await PublishBeaconAsync();
         StartTunnelWatchdog();
         return (true, GetPublicHttpsUrl(includeToken: true));
     }
 
-    private async Task<(bool ok, string urlOrError)> LaunchBestPublicTunnelAsync()
+    private async Task<(bool ok, string urlOrError)> LaunchBestPublicTunnelAsync(CancellationToken ct)
     {
         string lastReason = "未知错误";
 
         // 1) Primary: Cloudflare Quick Tunnel (http2 avoids UDP/QUIC blocks on proxies)
         string? cfExe = FindCloudflared();
-        if (cfExe is not null)
+        if (cfExe is not null && !ct.IsCancellationRequested)
         {
             var cf = await TryLaunchTunnelProcessAsync(
                 cfExe,
                 $"tunnel --protocol http2 --no-autoupdate --url http://127.0.0.1:{_port}",
-                timeoutSeconds: 8);
+                timeoutSeconds: 8, ct);
             if (cf.ok)
             {
                 ActivityLog.Record("MobilePWA", "public_tunnel", true, $"Cloudflare HTTPS tunnel ready: {cf.urlOrError}");
                 return (true, cf.urlOrError);
             }
             lastReason = $"Cloudflare: {cf.urlOrError}";
+            if (!ct.IsCancellationRequested)
+                ActivityLog.Record("MobilePWA", "public_tunnel", false, lastReason);
         }
 
         // 2) Instant Fallback: Windows built-in OpenSSH -> localhost.run (zero account, immune to CF 429 on shared proxy IPs)
         string? sshExe = FindSsh();
-        if (sshExe is not null)
+        if (sshExe is not null && !ct.IsCancellationRequested)
         {
             var lhr = await TryLaunchTunnelProcessAsync(
                 sshExe,
                 $"-o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=8 -T -R 80:127.0.0.1:{_port} nokey@localhost.run",
-                timeoutSeconds: 12);
+                timeoutSeconds: 12, ct);
             if (lhr.ok)
             {
                 ActivityLog.Record("MobilePWA", "public_tunnel", true, $"localhost.run HTTPS tunnel ready: {lhr.urlOrError}");
                 return (true, lhr.urlOrError);
             }
             lastReason = $"{lastReason} | localhost.run: {lhr.urlOrError}";
+            if (!ct.IsCancellationRequested)
+                ActivityLog.Record("MobilePWA", "public_tunnel", false, $"localhost.run: {lhr.urlOrError}");
         }
 
         return (false, $"公网 HTTPS 隧道启动失败（{lastReason}）。请检查网络或先用「局域网手机远程」。");
@@ -208,24 +230,32 @@ internal sealed class MobileRemoteServer : IDisposable
 
     private async Task PublishBeaconAsync()
     {
-        if (string.IsNullOrEmpty(_beaconTopic) || string.IsNullOrEmpty(_publicHttpsUrl)) return;
+        await _beaconPublishGate.WaitAsync();
         try
         {
+            string url = _publicHttpsUrl;
+            if (string.IsNullOrEmpty(_beaconTopic) || string.IsNullOrEmpty(url)) return;
             // SECURITY: Beacon ONLY publishes non-secret endpoint URLs; mobile.token NEVER leaves PC/phone!
             string payload = JsonSerializer.Serialize(new
             {
-                publicUrl = _publicHttpsUrl.TrimEnd('/'),
+                publicUrl = url.TrimEnd('/'),
                 lanUrl = $"http://{_boundIp}:{_port}",
                 ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
             });
             using var content = new StringContent(payload, Encoding.UTF8, "text/plain");
-            await BeaconHttp.PostAsync($"https://ntfy.sh/{_beaconTopic}", content);
-            ActivityLog.Record("MobilePWA", "beacon", true, $"Updated auto-discovery beacon ({_publicHttpsUrl})");
+            using var response = await BeaconHttp.PostAsync($"https://ntfy.sh/{_beaconTopic}", content);
+            response.EnsureSuccessStatusCode();
+            ActivityLog.Record("MobilePWA", "beacon", true, $"Updated auto-discovery beacon ({url})");
         }
-        catch { }
+        catch (Exception ex) { ActivityLog.Record("MobilePWA", "beacon", false, ex.GetType().Name); }
+        finally { _beaconPublishGate.Release(); }
     }
 
-    private static readonly HttpClient HealthHttp = new() { Timeout = TimeSpan.FromSeconds(8) };
+    private static readonly HttpClient HealthHttp = new(new HttpClientHandler { AllowAutoRedirect = false })
+    {
+        Timeout = TimeSpan.FromSeconds(8)
+    };
+    private static readonly TimeSpan TunnelReadinessTimeout = TimeSpan.FromSeconds(15);
 
     private static readonly string TunnelPidFilePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -240,12 +270,14 @@ internal sealed class MobileRemoteServer : IDisposable
             if (!File.Exists(TunnelPidFilePath)) return;
             foreach (var line in File.ReadAllLines(TunnelPidFilePath))
             {
-                if (!int.TryParse(line.Trim(), out int pid)) continue;
+                var identity = line.Split(':', 2);
+                if (identity.Length != 2 || !int.TryParse(identity[0], out int pid)
+                    || !long.TryParse(identity[1], out long startedAt)) continue;
                 try
                 {
                     using var p = Process.GetProcessById(pid);
-                    string name = p.ProcessName.ToLowerInvariant();
-                    if (name is "ssh" or "cloudflared")
+                    if (p.ProcessName.ToLowerInvariant() is ("ssh" or "cloudflared")
+                        && p.StartTime.ToUniversalTime().Ticks == startedAt)
                         p.Kill(entireProcessTree: true);
                 }
                 catch { }
@@ -255,28 +287,27 @@ internal sealed class MobileRemoteServer : IDisposable
         catch { }
     }
 
-    private static void RecordTunnelPid(int pid)
+    private static void RecordTunnelPid(Process process)
     {
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(TunnelPidFilePath)!);
-            File.AppendAllText(TunnelPidFilePath, pid + Environment.NewLine);
+            File.AppendAllText(TunnelPidFilePath, $"{process.Id}:{process.StartTime.ToUniversalTime().Ticks}{Environment.NewLine}");
         }
         catch { }
     }
 
     /// <summary>Real end-to-end check: does the public URL actually serve the GhostStage page?</summary>
-    private async Task<bool> IsPublicUrlHealthyAsync()
+    private static async Task<bool> IsPublicUrlHealthyAsync(string url, CancellationToken cancellationToken)
     {
-        string url = _publicHttpsUrl;
         if (string.IsNullOrEmpty(url)) return false;
         try
         {
-            using var resp = await HealthHttp.GetAsync(url.TrimEnd('/') + "/");
+            using var resp = await HealthHttp.GetAsync(url.TrimEnd('/') + "/", cancellationToken);
             if (!resp.IsSuccessStatusCode) return false;
-            string body = await resp.Content.ReadAsStringAsync();
-            if (body.Contains("no tunnel", StringComparison.OrdinalIgnoreCase)) return false;
-            return body.Contains("GhostStage", StringComparison.OrdinalIgnoreCase);
+            string body = await resp.Content.ReadAsStringAsync(cancellationToken);
+            return body.Contains("<title>GhostStage", StringComparison.OrdinalIgnoreCase)
+                && !body.Contains("no tunnel", StringComparison.OrdinalIgnoreCase);
         }
         catch { return false; }
     }
@@ -299,24 +330,37 @@ internal sealed class MobileRemoteServer : IDisposable
 
                 if (!IsRunning || ct.IsCancellationRequested) break;
 
-                bool procDead = _tunnelProc is null || _tunnelProc.HasExited;
-                bool healthy = !procDead && await IsPublicUrlHealthyAsync();
+                var proc = _tunnelProc;
+                string checkedUrl = _publicHttpsUrl;
+                bool procDead = !IsPublicTunnelRunning;
+                bool healthy = !procDead && await IsPublicUrlHealthyAsync(checkedUrl, ct);
+                if (ct.IsCancellationRequested || !IsRunning) break;
                 failStreak = healthy ? 0 : failStreak + 1;
 
                 // Process died, or URL shows 'no tunnel' twice in a row (domain rotated / silent disconnect)
                 if (procDead || failStreak >= 2)
                 {
-                    ActivityLog.Record("MobilePWA", "tunnel_heal", true, $"Public tunnel unhealthy (dead={procDead}); auto-reconnecting...");
-                    var (ok, urlOrErr) = await LaunchBestPublicTunnelAsync();
-                    if (ok)
+                    await _tunnelLaunchGate.WaitAsync(ct);
+                    try
                     {
-                        _publicHttpsUrl = urlOrErr;
-                        await PublishBeaconAsync();
-                        lastBeaconUtc = DateTime.UtcNow;
-                        failStreak = 0;
+                        if (ct.IsCancellationRequested || !IsRunning) break;
+                        if (!ReferenceEquals(_tunnelProc, proc) || _publicHttpsUrl != checkedUrl)
+                        {
+                            failStreak = 0;
+                            continue;
+                        }
+                        ActivityLog.Record("MobilePWA", "tunnel_heal", true, $"Public tunnel unhealthy (dead={procDead}); auto-reconnecting...");
+                        var (ok, _) = await LaunchBestPublicTunnelAsync(ct);
+                        if (ok)
+                        {
+                            await PublishBeaconAsync();
+                            lastBeaconUtc = DateTime.UtcNow;
+                            failStreak = 0;
+                        }
                     }
+                    finally { _tunnelLaunchGate.Release(); }
                 }
-                else if ((DateTime.UtcNow - lastBeaconUtc) > TimeSpan.FromHours(4))
+                else if (healthy && (DateTime.UtcNow - lastBeaconUtc) > TimeSpan.FromHours(4))
                 {
                     // Refresh beacon before 12h cache TTL expires
                     await PublishBeaconAsync();
@@ -326,7 +370,8 @@ internal sealed class MobileRemoteServer : IDisposable
         }, ct);
     }
 
-    private async Task<(bool ok, string urlOrError)> TryLaunchTunnelProcessAsync(string fileName, string arguments, int timeoutSeconds)
+    private async Task<(bool ok, string urlOrError)> TryLaunchTunnelProcessAsync(
+        string fileName, string arguments, int timeoutSeconds, CancellationToken ct)
     {
         StopTunnelOnly();
         try
@@ -343,25 +388,51 @@ internal sealed class MobileRemoteServer : IDisposable
             var proc = Process.Start(psi);
             if (proc is null) return (false, "进程启动失败");
             _tunnelProc = proc;
-            RecordTunnelPid(proc.Id);
+            RecordTunnelPid(proc);
 
             var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
             string? earlyError = null;
+            object announcementGate = new();
+            string candidateUrl = string.Empty;
+            bool active = false;
+
+            async Task ApplyRotationAsync(string url)
+            {
+                using var readinessCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                readinessCts.CancelAfter(TunnelReadinessTimeout);
+                while (!readinessCts.IsCancellationRequested && ReferenceEquals(_tunnelProc, proc))
+                {
+                    if (await IsPublicUrlHealthyAsync(url, readinessCts.Token))
+                    {
+                        lock (announcementGate)
+                        {
+                            if (ct.IsCancellationRequested || !ReferenceEquals(_tunnelProc, proc)
+                                || candidateUrl != url || _publicHttpsUrl == url) return;
+                            _publicHttpsUrl = url;
+                        }
+                        ActivityLog.Record("MobilePWA", "tunnel_rotate", true, $"Tunnel domain rotated: {url}");
+                        await PublishBeaconAsync();
+                        return;
+                    }
+                    await Task.Delay(TimeSpan.FromSeconds(1), readinessCts.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                }
+            }
+
             DataReceivedEventHandler handler = (_, e) =>
             {
                 if (string.IsNullOrEmpty(e.Data)) return;
                 var m = TunnelUrlRegex.Match(e.Data);
                 if (m.Success)
                 {
-                    if (!tcs.TrySetResult(m.Value) &&
-                        ReferenceEquals(_tunnelProc, proc) &&
-                        !string.Equals(_publicHttpsUrl, m.Value, StringComparison.OrdinalIgnoreCase))
+                    bool probeRotation;
+                    lock (announcementGate)
                     {
-                        // Live domain rotation announced by the tunnel provider -> follow it instantly
-                        _publicHttpsUrl = m.Value;
-                        ActivityLog.Record("MobilePWA", "tunnel_rotate", true, $"Tunnel domain rotated: {m.Value}");
-                        _ = PublishBeaconAsync();
+                        if (candidateUrl == m.Value) return;
+                        candidateUrl = m.Value;
+                        probeRotation = active;
                     }
+                    tcs.TrySetResult(m.Value);
+                    if (probeRotation) _ = ApplyRotationAsync(m.Value);
                     return;
                 }
                 if (e.Data.Contains("status 429", StringComparison.OrdinalIgnoreCase) ||
@@ -382,15 +453,35 @@ internal sealed class MobileRemoteServer : IDisposable
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
 
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
-            timeoutCts.Token.Register(() => tcs.TrySetResult(null));
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+            using var registration = timeoutCts.Token.Register(() => tcs.TrySetResult(null));
             string? url = await tcs.Task;
             if (string.IsNullOrEmpty(url))
             {
                 StopTunnelOnly();
                 return (false, earlyError ?? $"超时 ({timeoutSeconds}s)");
             }
-            return (true, url);
+            using var readinessCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            readinessCts.CancelAfter(TunnelReadinessTimeout);
+            while (!readinessCts.IsCancellationRequested && !proc.HasExited)
+            {
+                lock (announcementGate) url = candidateUrl;
+                if (await IsPublicUrlHealthyAsync(url, readinessCts.Token))
+                {
+                    lock (announcementGate)
+                    {
+                        if (ct.IsCancellationRequested || !ReferenceEquals(_tunnelProc, proc)) break;
+                        if (candidateUrl != url) continue;
+                        _publicHttpsUrl = url;
+                        active = true;
+                        return (true, url);
+                    }
+                }
+                await Task.Delay(TimeSpan.FromSeconds(1), readinessCts.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+            StopTunnelOnly();
+            return (false, "隧道已分配地址，但公网探测未通过");
         }
         catch (Exception ex)
         {
