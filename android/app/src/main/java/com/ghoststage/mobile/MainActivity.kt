@@ -271,47 +271,51 @@ class MainActivity : AppCompatActivity() {
             }
 
             // 3) Self-healing: pull latest tunnel URL from fixed Beacon (zero re-paste after PC restart!)
+            //    The PC watchdog re-publishes within ~30s after a tunnel dies, so keep polling up to ~60s.
             if (beacon.isNotEmpty()) {
-                mainHandler.post {
-                    if (!isFinishing && !isDestroyed)
-                        setRouteBadge("🔄 自动同步电脑新地址...", Color.parseColor("#D29922"))
-                }
-                val resolved = fetchBeaconEndpoints(beacon)
-                if (resolved != null) {
-                    val freshPub = normalizeBaseUrl(resolved.first)
-                    val freshLan = normalizeBaseUrl(resolved.second)
-                    val editor = prefs.edit()
-                    if (freshPub.isNotEmpty()) editor.putString(KEY_PUBLIC_URL, freshPub)
-                    if (freshLan.isNotEmpty()) editor.putString(KEY_LAN_URL, freshLan)
-                    editor.apply()
+                for (attempt in 1..12) {
+                    mainHandler.post {
+                        if (!isFinishing && !isDestroyed)
+                            setRouteBadge("🔄 等电脑自愈新地址 ($attempt/12)...", Color.parseColor("#D29922"))
+                    }
+                    val resolved = fetchBeaconEndpoints(beacon)
+                    if (resolved != null) {
+                        val freshPub = normalizeBaseUrl(resolved.first)
+                        val freshLan = normalizeBaseUrl(resolved.second)
+                        val editor = prefs.edit()
+                        if (freshPub.isNotEmpty()) editor.putString(KEY_PUBLIC_URL, freshPub)
+                        if (freshLan.isNotEmpty()) editor.putString(KEY_LAN_URL, freshLan)
+                        editor.apply()
 
-                    // Re-try fresh LAN first, then fresh 5G Public URL
-                    if (freshLan.isNotEmpty() && probeUrl(freshLan, LAN_PROBE_TIMEOUT_MS)) {
-                        mainHandler.post {
-                            if (!isFinishing && !isDestroyed)
-                                loadTargetUrl(freshLan, "⚡ 局域网直连 (<5ms)", Color.parseColor("#3FB950"))
+                        if (freshLan.isNotEmpty() && probeUrl(freshLan, LAN_PROBE_TIMEOUT_MS)) {
+                            mainHandler.post {
+                                if (!isFinishing && !isDestroyed)
+                                    loadTargetUrl(freshLan, "⚡ 局域网直连 (<5ms)", Color.parseColor("#3FB950"))
+                            }
+                            return@execute
                         }
-                        return@execute
-                    }
-                    if (freshPub.isNotEmpty()) {
-                        mainHandler.post {
-                            if (!isFinishing && !isDestroyed)
-                                loadTargetUrl(freshPub, "🌐 5G自动自愈重连", Color.parseColor("#58A6FF"))
+                        // Only load the fresh public URL once it is VERIFIED alive (never show 'no tunnel')
+                        if (freshPub.isNotEmpty() && probeUrl(freshPub, PUBLIC_PROBE_TIMEOUT_MS)) {
+                            mainHandler.post {
+                                if (!isFinishing && !isDestroyed)
+                                    loadTargetUrl(freshPub, "🌐 5G自动自愈重连", Color.parseColor("#58A6FF"))
+                            }
+                            return@execute
                         }
-                        return@execute
                     }
+                    try { Thread.sleep(5000) } catch (_: InterruptedException) { return@execute }
                 }
             }
 
-            // 4) Fallback: load publicUrl anyway if configured, else report unreachable
+            // 4) Nothing reachable: tell the user clearly instead of showing a dead page
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
-                if (publicUrl.isNotEmpty()) {
-                    loadTargetUrl(publicUrl, "🌐 5G公网加密", Color.parseColor("#58A6FF"))
-                } else {
-                    setRouteBadge("⚠️ 电脑暂未上线", Color.parseColor("#F85149"))
-                    Toast.makeText(this, "未探测到电脑端在线，请确认电脑端 GhostStage 已开启", Toast.LENGTH_LONG).show()
-                }
+                setRouteBadge("⚠️ 电脑暂未上线", Color.parseColor("#F85149"))
+                Toast.makeText(
+                    this,
+                    "电脑端暂不可达：请确认电脑开机且 GhostStage 在运行，稍后点「刷新」",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
     }
