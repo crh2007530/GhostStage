@@ -1,6 +1,9 @@
 using System.Diagnostics;
+using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace GhostStage.Core;
 
@@ -353,6 +356,61 @@ internal static class CrewChatBus
         }
     }
 
+    private static readonly HttpClient FastApiHttp = new() { Timeout = TimeSpan.FromSeconds(25) };
+    private static readonly Regex DeepSeekApiKeyRegex = new(@"sk-[A-Za-z0-9]{16,}", RegexOptions.Compiled);
+
+    private static string? ResolveDeepSeekApiKey()
+    {
+        string? key = Environment.GetEnvironmentVariable("DEEPSEEK_API_KEY");
+        if (!string.IsNullOrWhiteSpace(key)) return key.Trim();
+        try
+        {
+            string credPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".dsh", ".credentials.yaml");
+            if (File.Exists(credPath))
+            {
+                var m = DeepSeekApiKeyRegex.Match(File.ReadAllText(credPath));
+                if (m.Success) return m.Value;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static async Task<string?> TryCallDeepSeekApiDirectAsync(string prompt)
+    {
+        string? key = ResolveDeepSeekApiKey();
+        if (string.IsNullOrWhiteSpace(key)) return null;
+        try
+        {
+            var payload = new
+            {
+                model = "deepseek-chat",
+                messages = new[] { new { role = "user", content = prompt } },
+                max_tokens = 260,
+                temperature = 0.7
+            };
+            using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.deepseek.com/chat/completions")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+            };
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+            using var resp = await FastApiHttp.SendAsync(req);
+            if (!resp.IsSuccessStatusCode) return null;
+            string json = await resp.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("choices", out var choices) && choices.GetArrayLength() > 0)
+            {
+                var msg = choices[0].GetProperty("message");
+                if (msg.TryGetProperty("content", out var content))
+                    return content.GetString()?.Trim();
+            }
+        }
+        catch { }
+        return null;
+    }
+
     public static async Task<(bool ok, string message, CrewChatMessage? reply)> SummonDeepSeekAsync(string? instruction = null)
     {
         if (Interlocked.CompareExchange(ref _dsBusy, 1, 0) != 0)
@@ -364,14 +422,7 @@ internal static class CrewChatBus
 
         try
         {
-            string? dshJs = FindDshJs();
-            if (dshJs is null)
-            {
-                TaskProgressTracker.Finish(taskId, false, "未找到 dsh CLI");
-                return (false, "本机未找到 DeepSeek Harness (dsh) CLI。", null);
-            }
-
-            string transcript = BuildTranscript(14);
+            string transcript = BuildTranscript(10);
             string wsContext = string.IsNullOrEmpty(_activeWorkspace)
                 ? "当前为通用讨论模式（未绑定特定代码仓库）。"
                 : $"当前选定的讨论工作区/项目目录为：{_activeWorkspace}（你位于该目录，如讨论该项目可结合实际工程情况发言）。";
@@ -382,7 +433,24 @@ internal static class CrewChatBus
                 $"重要规则：不要调用任何读取文件或命令行工具，直接根据下面的群聊记录，以自然、犀利、有观点的中文回复（控制在 150 字以内，只输出你的发言正文）：{extra}\n\n" +
                 $"--- 最近群聊记录 ---\n{transcript}\n--- 记录结束 ---";
 
-            TaskProgressTracker.Update(taskId, percent: 55, statusText: "DeepSeek 正在思考回复(5~15秒)...");
+            // Fast-path: Direct DeepSeek HTTPS API (1~2s, skips Node.js + dsh cold start!)
+            TaskProgressTracker.Update(taskId, percent: 55, statusText: "DeepSeek 极速直连思考中(1~3秒)...");
+            string? fastReply = await TryCallDeepSeekApiDirectAsync(prompt);
+            if (!string.IsNullOrWhiteSpace(fastReply))
+            {
+                var fastMsg = Post("DeepSeek", fastReply);
+                TaskProgressTracker.Finish(taskId, true, "DeepSeek 已极速发言");
+                return (true, "DeepSeek 已极速回复到群聊。", fastMsg);
+            }
+
+            string? dshJs = FindDshJs();
+            if (dshJs is null)
+            {
+                TaskProgressTracker.Finish(taskId, false, "未找到 dsh CLI");
+                return (false, "本机未找到 DeepSeek Harness (dsh) CLI。", null);
+            }
+
+            TaskProgressTracker.Update(taskId, percent: 60, statusText: "DeepSeek 正在思考回复...");
 
             string workDir = (!string.IsNullOrEmpty(_activeWorkspace) && Directory.Exists(_activeWorkspace))
                 ? _activeWorkspace.TrimEnd('\\', '/')

@@ -46,7 +46,9 @@ class MainActivity : AppCompatActivity() {
         const val KEY_LAN_URL = "lan_url"
         const val KEY_PUBLIC_URL = "public_url"
         const val KEY_TOKEN = "token"
+        const val KEY_BEACON = "beacon"
         const val LAN_PROBE_TIMEOUT_MS = 900
+        const val PUBLIC_PROBE_TIMEOUT_MS = 3500
     }
 
     private lateinit var prefs: SharedPreferences
@@ -239,37 +241,114 @@ class MainActivity : AppCompatActivity() {
     private fun connectWithAutoFailover() {
         val lanUrl = normalizeBaseUrl(prefs.getString(KEY_LAN_URL, "").orEmpty())
         val publicUrl = normalizeBaseUrl(prefs.getString(KEY_PUBLIC_URL, "").orEmpty())
+        val beacon = prefs.getString(KEY_BEACON, "").orEmpty().trim()
         activeToken = prefs.getString(KEY_TOKEN, "").orEmpty().trim()
 
-        if (lanUrl.isEmpty() && publicUrl.isEmpty()) {
+        if (lanUrl.isEmpty() && publicUrl.isEmpty() && beacon.isEmpty()) {
             setRouteBadge("⚠️ 未配置线路", Color.parseColor("#D29922"))
             Toast.makeText(this, "请先粘贴或配置 GhostStage 线路", Toast.LENGTH_SHORT).show()
             return
         }
 
-        if (lanUrl.isEmpty()) {
-            loadTargetUrl(publicUrl, "🌐 5G公网加密", Color.parseColor("#58A6FF"))
-            return
-        }
-
-        setRouteBadge("⏳ 探测局域网...", Color.parseColor("#8B949E"))
+        setRouteBadge("⏳ 智能寻址中...", Color.parseColor("#8B949E"))
         probeExecutor.execute {
-            val lanReachable = probeUrl(lanUrl, LAN_PROBE_TIMEOUT_MS)
-            mainHandler.post {
-                if (isFinishing || isDestroyed) return@post
-                if (lanReachable) {
-                    loadTargetUrl(lanUrl, "⚡ 局域网直连", Color.parseColor("#3FB950"))
-                } else if (publicUrl.isNotEmpty()) {
-                    loadTargetUrl(publicUrl, "🌐 5G公网加密", Color.parseColor("#58A6FF"))
-                } else {
-                    setRouteBadge("⚠️ 局域网不可达", Color.parseColor("#F85149"))
-                    Toast.makeText(
-                        this,
-                        "局域网 900ms 探测超时，且未配置公网备用线路",
-                        Toast.LENGTH_LONG
-                    ).show()
+            // 1) Try ultra-fast LAN Wi-Fi (<5ms) first
+            if (lanUrl.isNotEmpty() && probeUrl(lanUrl, LAN_PROBE_TIMEOUT_MS)) {
+                mainHandler.post {
+                    if (!isFinishing && !isDestroyed)
+                        loadTargetUrl(lanUrl, "⚡ 局域网直连 (<5ms)", Color.parseColor("#3FB950"))
+                }
+                return@execute
+            }
+
+            // 2) Try saved 5G Public HTTPS (verify it is alive and not 'no tunnel')
+            if (publicUrl.isNotEmpty() && probeUrl(publicUrl, PUBLIC_PROBE_TIMEOUT_MS)) {
+                mainHandler.post {
+                    if (!isFinishing && !isDestroyed)
+                        loadTargetUrl(publicUrl, "🌐 5G公网加密", Color.parseColor("#58A6FF"))
+                }
+                return@execute
+            }
+
+            // 3) Self-healing: pull latest tunnel URL from fixed Beacon (zero re-paste after PC restart!)
+            if (beacon.isNotEmpty()) {
+                mainHandler.post {
+                    if (!isFinishing && !isDestroyed)
+                        setRouteBadge("🔄 自动同步电脑新地址...", Color.parseColor("#D29922"))
+                }
+                val resolved = fetchBeaconEndpoints(beacon)
+                if (resolved != null) {
+                    val freshPub = normalizeBaseUrl(resolved.first)
+                    val freshLan = normalizeBaseUrl(resolved.second)
+                    val editor = prefs.edit()
+                    if (freshPub.isNotEmpty()) editor.putString(KEY_PUBLIC_URL, freshPub)
+                    if (freshLan.isNotEmpty()) editor.putString(KEY_LAN_URL, freshLan)
+                    editor.apply()
+
+                    // Re-try fresh LAN first, then fresh 5G Public URL
+                    if (freshLan.isNotEmpty() && probeUrl(freshLan, LAN_PROBE_TIMEOUT_MS)) {
+                        mainHandler.post {
+                            if (!isFinishing && !isDestroyed)
+                                loadTargetUrl(freshLan, "⚡ 局域网直连 (<5ms)", Color.parseColor("#3FB950"))
+                        }
+                        return@execute
+                    }
+                    if (freshPub.isNotEmpty()) {
+                        mainHandler.post {
+                            if (!isFinishing && !isDestroyed)
+                                loadTargetUrl(freshPub, "🌐 5G自动自愈重连", Color.parseColor("#58A6FF"))
+                        }
+                        return@execute
+                    }
                 }
             }
+
+            // 4) Fallback: load publicUrl anyway if configured, else report unreachable
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (publicUrl.isNotEmpty()) {
+                    loadTargetUrl(publicUrl, "🌐 5G公网加密", Color.parseColor("#58A6FF"))
+                } else {
+                    setRouteBadge("⚠️ 电脑暂未上线", Color.parseColor("#F85149"))
+                    Toast.makeText(this, "未探测到电脑端在线，请确认电脑端 GhostStage 已开启", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun fetchBeaconEndpoints(beaconTopic: String): Pair<String, String>? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("https://ntfy.sh/${Uri.encode(beaconTopic)}/json?poll=1&since=12h")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 5000
+                requestMethod = "GET"
+            }
+            if (conn.responseCode !in 200..299) return null
+            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            var latestPub = ""
+            var latestLan = ""
+            for (line in text.lineSequence()) {
+                val t = line.trim()
+                if (t.isEmpty()) continue
+                try {
+                    val outer = JSONObject(t)
+                    val msg = outer.optString("message", "").trim()
+                    if (msg.startsWith("{")) {
+                        val inner = JSONObject(msg)
+                        val p = inner.optString("publicUrl", "").trim()
+                        val l = inner.optString("lanUrl", "").trim()
+                        if (p.startsWith("http")) latestPub = p
+                        if (l.startsWith("http")) latestLan = l
+                    }
+                } catch (_: Exception) { }
+            }
+            if (latestPub.isNotEmpty() || latestLan.isNotEmpty()) Pair(latestPub, latestLan) else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
         }
     }
 
@@ -284,7 +363,15 @@ class MainActivity : AppCompatActivity() {
                 instanceFollowRedirects = false
             }
             val code = conn.responseCode
-            code in 200..499
+            if (code !in 200..399) return false
+            val head = try {
+                val buf = ByteArray(256)
+                val n = conn.inputStream.read(buf)
+                if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
+            } catch (_: Exception) { "" }
+            // Reject stale localhost.run ('no tunnel') or Cloudflare error pages
+            if (head.contains("no tunnel", ignoreCase = true)) return false
+            head.contains("GhostStage", ignoreCase = true) || head.contains("<!doctype html", ignoreCase = true)
         } catch (_: Exception) {
             false
         } finally {
@@ -352,10 +439,17 @@ class MainActivity : AppCompatActivity() {
             initial = prefs.getString(KEY_PUBLIC_URL, "").orEmpty()
         )
 
-        val tokenLabel = fieldLabel("🔑 访问令牌 (Token)")
+        val tokenLabel = fieldLabel("🔑 访问令牌 (Token · 持久化不变)")
         val tokenInput = createInputField(
             hint = "自动从 #token= 提取，也可手动填写",
             initial = prefs.getString(KEY_TOKEN, "").orEmpty(),
+            isPassword = false
+        )
+
+        val beaconLabel = fieldLabel("📡 自动寻址信标 (重启电脑免重连)")
+        val beaconInput = createInputField(
+            hint = "自动从 &beacon= 提取（仅同步地址，绝不含密钥）",
+            initial = prefs.getString(KEY_BEACON, "").orEmpty(),
             isPassword = false
         )
 
@@ -366,8 +460,14 @@ class MainActivity : AppCompatActivity() {
             } else {
                 publicInput.setText(parsed.baseUrl)
             }
+            if (parsed.lanUrl.isNotEmpty()) {
+                lanInput.setText(parsed.lanUrl)
+            }
             if (parsed.token.isNotEmpty()) {
                 tokenInput.setText(parsed.token)
+            }
+            if (parsed.beacon.isNotEmpty()) {
+                beaconInput.setText(parsed.beacon)
             }
         }
 
@@ -411,6 +511,8 @@ class MainActivity : AppCompatActivity() {
         container.addView(publicInput)
         container.addView(tokenLabel)
         container.addView(tokenInput)
+        container.addView(beaconLabel)
+        container.addView(beaconInput)
 
         val scroll = ScrollView(this).apply {
             addView(container)
@@ -423,10 +525,12 @@ class MainActivity : AppCompatActivity() {
                 val lan = normalizeBaseUrl(lanInput.text.toString())
                 val pub = normalizeBaseUrl(publicInput.text.toString())
                 val tok = tokenInput.text.toString().trim()
+                val bcn = beaconInput.text.toString().trim()
                 prefs.edit()
                     .putString(KEY_LAN_URL, lan)
                     .putString(KEY_PUBLIC_URL, pub)
                     .putString(KEY_TOKEN, tok)
+                    .putString(KEY_BEACON, bcn)
                     .apply()
                 connectWithAutoFailover()
             }
@@ -434,7 +538,13 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private data class ParsedLink(val baseUrl: String, val token: String, val isLan: Boolean)
+    private data class ParsedLink(
+        val baseUrl: String,
+        val token: String,
+        val isLan: Boolean,
+        val lanUrl: String = "",
+        val beacon: String = ""
+    )
 
     private fun parsePairingLink(raw: String): ParsedLink? {
         val trimmed = raw.trim()
@@ -450,10 +560,23 @@ class MainActivity : AppCompatActivity() {
         val baseUrl = "$scheme://$host$portPart"
 
         var token = ""
+        var lanUrl = ""
+        var beacon = ""
         val fragment = uri.fragment.orEmpty()
-        if (fragment.contains("token=")) {
-            token = fragment.substringAfter("token=").substringBefore("&").trim()
-        } else {
+        if (fragment.isNotEmpty()) {
+            for (pair in fragment.split("&")) {
+                val idx = pair.indexOf('=')
+                if (idx <= 0) continue
+                val k = pair.substring(0, idx).trim()
+                val v = Uri.decode(pair.substring(idx + 1).trim())
+                when (k) {
+                    "token" -> token = v
+                    "lan" -> lanUrl = normalizeBaseUrl(v)
+                    "beacon" -> beacon = v
+                }
+            }
+        }
+        if (token.isEmpty()) {
             val queryToken = uri.getQueryParameter("token")
             if (!queryToken.isNullOrBlank()) {
                 token = queryToken.trim()
@@ -461,7 +584,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val isLan = isLanHost(scheme, host)
-        return ParsedLink(baseUrl, Uri.decode(token), isLan)
+        return ParsedLink(baseUrl, token, isLan, lanUrl, beacon)
     }
 
     private fun isLanHost(scheme: String, host: String): Boolean {

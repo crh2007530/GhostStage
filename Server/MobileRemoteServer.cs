@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Net;
+using System.Net.Http;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -38,8 +39,40 @@ internal sealed class MobileRemoteServer : IDisposable
     private string _mobileToken = string.Empty;
     private string _boundIp = "127.0.0.1";
     private string _publicHttpsUrl = string.Empty;
+    private string _beaconTopic = string.Empty;
+    private CancellationTokenSource? _tunnelWatchCts;
 
-    private static readonly Regex TunnelUrlRegex = new(@"https://[a-z0-9-]+\.trycloudflare\.com", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly HttpClient BeaconHttp = new() { Timeout = TimeSpan.FromSeconds(10) };
+    private static readonly Regex TunnelUrlRegex = new(@"https://[a-z0-9-]+\.(?:trycloudflare\.com|(?:[a-z0-9-]+\.)?lhr\.life)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    public static readonly string BeaconFilePath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "GhostStage",
+        "mobile_beacon.txt");
+
+    public static readonly string AutoStartFlagPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "GhostStage",
+        "mobile_auto.flag");
+
+    public static bool IsAutoStartEnabled() => File.Exists(AutoStartFlagPath);
+
+    public static void SetAutoStartEnabled(bool enabled)
+    {
+        try
+        {
+            if (enabled)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(AutoStartFlagPath)!);
+                File.WriteAllText(AutoStartFlagPath, "1");
+            }
+            else if (File.Exists(AutoStartFlagPath))
+            {
+                File.Delete(AutoStartFlagPath);
+            }
+        }
+        catch { }
+    }
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -80,67 +113,228 @@ internal sealed class MobileRemoteServer : IDisposable
         if (string.IsNullOrEmpty(_publicHttpsUrl)) return string.Empty;
         string baseUrl = _publicHttpsUrl.TrimEnd('/') + "/";
         if (!includeToken || string.IsNullOrEmpty(_mobileToken)) return baseUrl;
-        return $"{baseUrl}#token={Uri.EscapeDataString(_mobileToken)}";
+        string lanBase = $"http://{_boundIp}:{_port}";
+        string beaconPart = string.IsNullOrEmpty(_beaconTopic) ? "" : $"&beacon={Uri.EscapeDataString(_beaconTopic)}";
+        return $"{baseUrl}#token={Uri.EscapeDataString(_mobileToken)}&lan={Uri.EscapeDataString(lanBase)}{beaconPart}";
     }
 
     public async Task<(bool ok, string urlOrError)> StartPublicTunnelAsync()
     {
-        // Bind locally to 127.0.0.1 so traffic ONLY enters through the HTTPS Cloudflare tunnel!
-        if (!IsRunning && !Start("127.0.0.1"))
+        // Start dual-route listener (LAN Wi-Fi <5ms + localhost tunnel) with persistent mobile token
+        if (!IsRunning && !Start(bindIpOverride: null, persistentToken: true))
             return (false, "无法启动本地手机服务端口。");
 
+        _beaconTopic = LoadOrCreateBeaconTopic();
+
         if (IsPublicTunnelRunning)
+        {
+            _ = PublishBeaconAsync();
             return (true, GetPublicHttpsUrl(includeToken: true));
+        }
 
+        var (ok, urlOrErr) = await LaunchBestPublicTunnelAsync();
+        if (!ok)
+            return (false, urlOrErr);
+
+        _publicHttpsUrl = urlOrErr;
+        SetAutoStartEnabled(true);
+        await PublishBeaconAsync();
+        StartTunnelWatchdog();
+        return (true, GetPublicHttpsUrl(includeToken: true));
+    }
+
+    private async Task<(bool ok, string urlOrError)> LaunchBestPublicTunnelAsync()
+    {
+        string lastReason = "未知错误";
+
+        // 1) Primary: Cloudflare Quick Tunnel (http2 avoids UDP/QUIC blocks on proxies)
         string? cfExe = FindCloudflared();
-        if (cfExe is null)
-            return (false, "未找到 cloudflared，请先运行 winget install Cloudflare.cloudflared。");
+        if (cfExe is not null)
+        {
+            var cf = await TryLaunchTunnelProcessAsync(
+                cfExe,
+                $"tunnel --protocol http2 --no-autoupdate --url http://127.0.0.1:{_port}",
+                timeoutSeconds: 8);
+            if (cf.ok)
+            {
+                ActivityLog.Record("MobilePWA", "public_tunnel", true, $"Cloudflare HTTPS tunnel ready: {cf.urlOrError}");
+                return (true, cf.urlOrError);
+            }
+            lastReason = $"Cloudflare: {cf.urlOrError}";
+        }
 
+        // 2) Instant Fallback: Windows built-in OpenSSH -> localhost.run (zero account, immune to CF 429 on shared proxy IPs)
+        string? sshExe = FindSsh();
+        if (sshExe is not null)
+        {
+            var lhr = await TryLaunchTunnelProcessAsync(
+                sshExe,
+                $"-o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=8 -T -R 80:127.0.0.1:{_port} nokey@localhost.run",
+                timeoutSeconds: 12);
+            if (lhr.ok)
+            {
+                ActivityLog.Record("MobilePWA", "public_tunnel", true, $"localhost.run HTTPS tunnel ready: {lhr.urlOrError}");
+                return (true, lhr.urlOrError);
+            }
+            lastReason = $"{lastReason} | localhost.run: {lhr.urlOrError}";
+        }
+
+        return (false, $"公网 HTTPS 隧道启动失败（{lastReason}）。请检查网络或先用「局域网手机远程」。");
+    }
+
+    private static string LoadOrCreateBeaconTopic()
+    {
+        try
+        {
+            if (File.Exists(BeaconFilePath))
+            {
+                string existing = File.ReadAllText(BeaconFilePath).Trim();
+                if (existing.Length >= 16) return existing;
+            }
+        }
+        catch { }
+
+        string fresh = "gs-bcn-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(BeaconFilePath)!);
+            File.WriteAllText(BeaconFilePath, fresh);
+        }
+        catch { }
+        return fresh;
+    }
+
+    private async Task PublishBeaconAsync()
+    {
+        if (string.IsNullOrEmpty(_beaconTopic) || string.IsNullOrEmpty(_publicHttpsUrl)) return;
+        try
+        {
+            // SECURITY: Beacon ONLY publishes non-secret endpoint URLs; mobile.token NEVER leaves PC/phone!
+            string payload = JsonSerializer.Serialize(new
+            {
+                publicUrl = _publicHttpsUrl.TrimEnd('/'),
+                lanUrl = $"http://{_boundIp}:{_port}",
+                ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+            });
+            using var content = new StringContent(payload, Encoding.UTF8, "text/plain");
+            await BeaconHttp.PostAsync($"https://ntfy.sh/{_beaconTopic}", content);
+            ActivityLog.Record("MobilePWA", "beacon", true, $"Updated auto-discovery beacon ({_publicHttpsUrl})");
+        }
+        catch { }
+    }
+
+    private void StartTunnelWatchdog()
+    {
+        try { _tunnelWatchCts?.Cancel(); } catch { }
+        try { _tunnelWatchCts?.Dispose(); } catch { }
+        _tunnelWatchCts = new CancellationTokenSource();
+        var ct = _tunnelWatchCts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            var lastBeaconUtc = DateTime.UtcNow;
+            while (!ct.IsCancellationRequested && IsRunning)
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(20), ct); }
+                catch { break; }
+
+                if (!IsRunning || ct.IsCancellationRequested) break;
+
+                if (_tunnelProc is null || _tunnelProc.HasExited)
+                {
+                    ActivityLog.Record("MobilePWA", "tunnel_heal", true, "Public tunnel exited; auto-reconnecting...");
+                    var (ok, urlOrErr) = await LaunchBestPublicTunnelAsync();
+                    if (ok)
+                    {
+                        _publicHttpsUrl = urlOrErr;
+                        await PublishBeaconAsync();
+                        lastBeaconUtc = DateTime.UtcNow;
+                    }
+                }
+                else if ((DateTime.UtcNow - lastBeaconUtc) > TimeSpan.FromHours(4))
+                {
+                    // Refresh beacon before 12h cache TTL expires
+                    await PublishBeaconAsync();
+                    lastBeaconUtc = DateTime.UtcNow;
+                }
+            }
+        }, ct);
+    }
+
+    private async Task<(bool ok, string urlOrError)> TryLaunchTunnelProcessAsync(string fileName, string arguments, int timeoutSeconds)
+    {
+        StopTunnelOnly();
         try
         {
             var psi = new ProcessStartInfo
             {
-                FileName = cfExe,
-                Arguments = $"tunnel --no-autoupdate --url http://{_boundIp}:{_port}",
+                FileName = fileName,
+                Arguments = arguments,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
             var proc = Process.Start(psi);
-            if (proc is null) return (false, "启动 cloudflared 进程失败。");
+            if (proc is null) return (false, "进程启动失败");
             _tunnelProc = proc;
 
             var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            string? earlyError = null;
             DataReceivedEventHandler handler = (_, e) =>
             {
                 if (string.IsNullOrEmpty(e.Data)) return;
                 var m = TunnelUrlRegex.Match(e.Data);
-                if (m.Success) tcs.TrySetResult(m.Value);
+                if (m.Success)
+                {
+                    tcs.TrySetResult(m.Value);
+                    return;
+                }
+                if (e.Data.Contains("status 429", StringComparison.OrdinalIgnoreCase) ||
+                    e.Data.Contains("failed with status", StringComparison.OrdinalIgnoreCase))
+                {
+                    earlyError = e.Data.Trim();
+                    tcs.TrySetResult(null);
+                }
+            };
+            proc.EnableRaisingEvents = true;
+            proc.Exited += (_, _) =>
+            {
+                earlyError ??= $"进程提前退出 (code {proc.ExitCode})";
+                tcs.TrySetResult(null);
             };
             proc.OutputDataReceived += handler;
             proc.ErrorDataReceived += handler;
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
 
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
             timeoutCts.Token.Register(() => tcs.TrySetResult(null));
             string? url = await tcs.Task;
             if (string.IsNullOrEmpty(url))
             {
                 StopTunnelOnly();
-                return (false, "获取公网 HTTPS 隧道超时（请检查网络连接）。");
+                return (false, earlyError ?? $"超时 ({timeoutSeconds}s)");
             }
-
-            _publicHttpsUrl = url;
-            ActivityLog.Record("MobilePWA", "public_tunnel", true, $"HTTPS tunnel ready: {url}");
-            return (true, GetPublicHttpsUrl(includeToken: true));
+            return (true, url);
         }
         catch (Exception ex)
         {
             StopTunnelOnly();
-            return (false, $"公网隧道启动失败：{ex.Message}");
+            return (false, ex.Message);
         }
+    }
+
+    private static string? FindSsh()
+    {
+        var candidates = new[]
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "OpenSSH", "ssh.exe"),
+            @"C:\Program Files\Git\usr\bin\ssh.exe"
+        };
+        foreach (var c in candidates)
+            if (File.Exists(c)) return c;
+        return null;
     }
 
     private void StopTunnelOnly()
@@ -183,7 +377,7 @@ internal sealed class MobileRemoteServer : IDisposable
         "GhostStage",
         "mobile.token");
 
-    public bool Start(string? bindIpOverride = null, bool persistentToken = false)
+    public bool Start(string? bindIpOverride = null, bool persistentToken = true)
     {
         if (IsRunning) return true;
         try
@@ -193,10 +387,11 @@ internal sealed class MobileRemoteServer : IDisposable
                 ? LoadOrCreatePersistentMobileToken()
                 : Convert.ToHexString(RandomNumberGenerator.GetBytes(20)).ToLowerInvariant();
             _cts = new CancellationTokenSource();
-            _listener = new TcpListener(IPAddress.Parse(_boundIp), _port);
+            var bindAddr = string.IsNullOrWhiteSpace(bindIpOverride) ? IPAddress.Any : IPAddress.Parse(bindIpOverride);
+            _listener = new TcpListener(bindAddr, _port);
             _listener.Start();
             _acceptTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
-            ActivityLog.Record("MobilePWA", "start", true, $"Opt-in mobile server bound to {_boundIp}:{_port} (persistent={persistentToken})");
+            ActivityLog.Record("MobilePWA", "start", true, $"Opt-in mobile server bound to {bindAddr}:{_port} (LAN={_boundIp}, persistent={persistentToken})");
             return true;
         }
         catch (Exception ex)
@@ -251,6 +446,9 @@ internal sealed class MobileRemoteServer : IDisposable
 
     public void Stop()
     {
+        try { _tunnelWatchCts?.Cancel(); } catch { }
+        try { _tunnelWatchCts?.Dispose(); } catch { }
+        _tunnelWatchCts = null;
         StopTunnelOnly();
         try { _cts?.Cancel(); } catch { }
         try { _listener?.Stop(); } catch { }
@@ -797,10 +995,21 @@ async function runPipeline(preset) {
     btns.forEach(b => b.disabled = false);
   }
 }
-let lastCount = -1;
+let lastKey = '';
+let pollInFlight = false;
+let pollTimer = null;
+function schedulePoll(ms) {
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = setTimeout(poll, ms);
+}
 async function poll() {
+  if (pollInFlight) return;
+  pollInFlight = true;
+  let nextMs = 1500;
   try {
     const d = await api('/api/chat');
+    const busy = !!(d.deepseekBusy || d.gptBusy);
+    nextMs = busy ? 700 : 1500;
     document.getElementById('c-ds').className = 'agent' + (d.deepseekBusy ? ' busy' : '');
     document.getElementById('s-ds').innerText = d.deepseekBusy ? '折飞机思考中...' : '待命';
     document.getElementById('c-gpt').className = 'agent' + (d.gptBusy ? ' busy' : '');
@@ -827,30 +1036,48 @@ async function poll() {
     }
     if (d.activeWorkspace !== undefined && sel.value !== d.activeWorkspace) sel.value = d.activeWorkspace;
 
-    if (d.messages && d.messages.length !== lastCount) {
-      lastCount = d.messages.length;
-      const feed = document.getElementById('feed');
-      feed.innerHTML = d.messages.map(m => {
-        const icon = m.sender==='DeepSeek'?'🔵':m.sender==='GPT'?'🟢':m.sender==='Antigravity'?'🟣':m.sender==='User'?'👑':'📺';
-        return `<div class="msg ${m.sender}"><div class="meta">[${m.time}] ${icon} ${m.sender}</div><div class="body">${esc(m.text)}</div></div>`;
-      }).join('');
-      feed.scrollTop = feed.scrollHeight;
+    if (d.messages) {
+      const lastId = d.messages.length ? d.messages[d.messages.length - 1].id : 0;
+      const key = d.messages.length + ':' + lastId;
+      if (key !== lastKey) {
+        lastKey = key;
+        const feed = document.getElementById('feed');
+        feed.innerHTML = d.messages.map(m => {
+          const icon = m.sender==='DeepSeek'?'🔵':m.sender==='GPT'?'🟢':m.sender==='Antigravity'?'🟣':m.sender==='User'?'👑':'📺';
+          return `<div class="msg ${m.sender}"><div class="meta">[${m.time}] ${icon} ${m.sender}</div><div class="body">${esc(m.text)}</div></div>`;
+        }).join('');
+        feed.scrollTop = feed.scrollHeight;
+      }
     }
-  } catch {}
+  } catch {} finally {
+    pollInFlight = false;
+    schedulePoll(nextMs);
+  }
 }
 function esc(s) { return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 async function sendMsg() {
   const inp = document.getElementById('inp');
   const txt = inp.value.trim(); if (!txt) return;
   inp.value = '';
+  // Optimistic instant render (0ms local echo)
+  const feed = document.getElementById('feed');
+  const nowStr = new Date().toTimeString().slice(0, 8);
+  const tmp = document.createElement('div');
+  tmp.className = 'msg User';
+  tmp.style.opacity = '0.75';
+  tmp.innerHTML = `<div class="meta">[${nowStr}] 👑 User · 发送中...</div><div class="body">${esc(txt)}</div>`;
+  feed.appendChild(tmp);
+  feed.scrollTop = feed.scrollHeight;
+  lastKey = '';
   await api('/api/chat', 'POST', { action:'post', sender:'User', text:txt });
   poll();
 }
 async function summon(act) {
   const inp = document.getElementById('inp');
   if (inp.value.trim()) await sendMsg();
-  document.getElementById('status').innerText = '✈ 正在呼叫电脑端真 AI 回复（约 5~20 秒）...';
+  document.getElementById('status').innerText = '⚡ 极速呼叫电脑端真 AI 中（DeepSeek 约 1~3 秒，GPT 约 6~15 秒）...';
   ['b-gpt','b-ds','b-rd'].forEach(id => document.getElementById(id).disabled = true);
+  schedulePoll(700);
   try {
     await api('/api/chat', 'POST', { action: act });
     document.getElementById('status').innerText = '✔ 回复完成，已同步！';
@@ -869,7 +1096,6 @@ async function triggerPanic() {
   document.getElementById('status').innerText = '🛑 已触发电脑端急停锁！';
 }
 poll();
-setInterval(poll, 2000);
 </script>
 </body>
 </html>

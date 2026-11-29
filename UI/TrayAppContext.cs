@@ -78,6 +78,19 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             _trayIcon.ShowBalloonTip(2500, "GhostStage", $"已自动恢复上次异常退出的 {recoveredCount} 个后台窗口到主屏。", ToolTipIcon.Info);
         }
+
+        // Auto-resume dual-route (LAN + 5G HTTPS + self-healing beacon) if user previously enabled 5G remote
+        if (MobileRemoteServer.IsAutoStartEnabled())
+        {
+            _ = Task.Run(async () =>
+            {
+                var (ok, _) = await _mobileServer.StartPublicTunnelAsync();
+                if (ok)
+                {
+                    try { _pixelCrewForm.BeginInvoke(RebuildMenu); } catch { }
+                }
+            });
+        }
     }
 
     private void RegisterGlobalHotkeys()
@@ -340,7 +353,7 @@ internal sealed class TrayAppContext : ApplicationContext
         if (_mobileServer.IsRunning)
         {
             var stopMobile = new ToolStripMenuItem("🔒 关闭手机远程局域网端口");
-            stopMobile.Click += (_, _) => { _mobileServer.Stop(); RebuildMenu(); };
+            stopMobile.Click += (_, _) => { MobileRemoteServer.SetAutoStartEnabled(false); _mobileServer.Stop(); RebuildMenu(); };
             _menu.Items.Add(stopMobile);
         }
 
