@@ -4,7 +4,7 @@
 
 > **纯 .NET 9 原生零依赖（核心 DLL ~0.4 MB / 单文件 EXE ~25 MB）· 21 个 MCP 工具 · 8-bit 像素小队纸飞机群聊 + 三大 AI 实时额度条 · 声明式跨软件可验证闭环 `run_pipeline` · 原生 Android APK & 5G HTTPS 手机远程画中画 · 原子级 NTFS-ACL 鉴权 & 仅限本机解锁的急停锁**
 
-[English](README.md) | [简体中文](README_ZH.md) | [手机远程与工作流管道指南](docs/MOBILE_AND_PIPELINE.md) | [Android APK 构建](.github/workflows/android-apk.yml)
+[English](README.md) | [简体中文](README_ZH.md) | [手机远程与工作流管道指南](docs/MOBILE_AND_PIPELINE.md) | [Android APK 构建](.github/workflows/android-apk.yml) | [当前能力评估](docs/CAPABILITY_REVIEW_ZH.md)
 
 ---
 

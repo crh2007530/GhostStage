@@ -13,7 +13,7 @@
 [![Android APK](https://img.shields.io/badge/Android-Native%20Kotlin%20APK-3DDC84?logo=android)](.github/workflows/android-apk.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[English](README.md) | [简体中文](README_ZH.md) | [Mobile Remote & Pipeline Guide](docs/MOBILE_AND_PIPELINE.md)
+[English](README.md) | [简体中文](README_ZH.md) | [Mobile Remote & Pipeline Guide](docs/MOBILE_AND_PIPELINE.md) | [Capability review (中文)](docs/CAPABILITY_REVIEW_ZH.md)
 
 </div>
 
