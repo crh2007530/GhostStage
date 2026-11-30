@@ -31,6 +31,7 @@ internal sealed class PixelCrewForm : Form
     private readonly TextBox _inputBox;
     private readonly Button _sendBtn;
     private readonly Button _gptBtn;
+    private readonly Button _executeBtn;
     private readonly Button _dsBtn;
     private readonly Button _roundBtn;
     private readonly Button _clearBtn;
@@ -156,7 +157,8 @@ internal sealed class PixelCrewForm : Form
             ForeColor = Color.FromArgb(148, 163, 184),
             Font = new Font("Microsoft YaHei UI", 7.8f),
             Padding = new Padding(8, 2, 8, 0),
-            Text = "可直接输入 @gpt / @ds / /debate，或点下方按钮召唤真 AI"
+            Text = "Proteus 作业用「交给 GPT 执行」，讨论用下方回复按钮",
+            AutoEllipsis = true
         };
 
         _chatBox = new RichTextBox
@@ -173,12 +175,12 @@ internal sealed class PixelCrewForm : Form
         var bottomPanel = new Panel
         {
             Dock = DockStyle.Bottom,
-            Height = 72,
+            Height = 93,
             BackColor = Color.FromArgb(24, 28, 40),
             Padding = new Padding(8, 5, 8, 5)
         };
 
-        var inputRow = new Panel { Dock = DockStyle.Top, Height = 28 };
+        var inputRow = new Panel { Dock = DockStyle.Top, Height = 51 };
         _inputBox = new TextBox
         {
             Dock = DockStyle.Fill,
@@ -186,12 +188,18 @@ internal sealed class PixelCrewForm : Form
             ForeColor = Color.White,
             BorderStyle = BorderStyle.FixedSingle,
             Font = new Font("Microsoft YaHei UI", 8.8f),
-            PlaceholderText = "发消息给三个 AI（支持 @gpt / @ds / /debate）..."
+            Multiline = true,
+            AcceptsReturn = true,
+            ScrollBars = ScrollBars.Vertical,
+            PlaceholderText = "粘贴作业通知，或留空后点执行选文件"
         };
         _sendBtn = MakeChatBtn("发送", Color.FromArgb(71, 85, 105), 56);
         _sendBtn.Dock = DockStyle.Right;
+        _executeBtn = MakeChatBtn("交给 GPT 执行", Color.FromArgb(4, 120, 87), 121);
+        _executeBtn.Dock = DockStyle.Right;
         inputRow.Controls.Add(_inputBox);
         inputRow.Controls.Add(_sendBtn);
+        inputRow.Controls.Add(_executeBtn);
 
         var btnRow = new FlowLayoutPanel
         {
@@ -201,7 +209,7 @@ internal sealed class PixelCrewForm : Form
             WrapContents = false,
             Padding = new Padding(0, 3, 0, 0)
         };
-        _gptBtn = MakeChatBtn("🟢 @GPT", Color.FromArgb(22, 163, 74), 86);
+        _gptBtn = MakeChatBtn("🟢 @GPT 回复", Color.FromArgb(22, 163, 74), 96);
         _dsBtn = MakeChatBtn("🔵 @DeepSeek", Color.FromArgb(2, 132, 199), 104);
         _roundBtn = MakeChatBtn("🔥 圆桌互怼", Color.FromArgb(147, 51, 234), 96);
         _clearBtn = MakeChatBtn("清空", Color.FromArgb(51, 65, 85), 50);
@@ -248,6 +256,7 @@ internal sealed class PixelCrewForm : Form
             }
         };
         _gptBtn.Click += async (_, _) => await TriggerSummonAsync("gpt");
+        _executeBtn.Click += async (_, _) => await ExecuteAssignmentAsync();
         _dsBtn.Click += async (_, _) => await TriggerSummonAsync("deepseek");
         _roundBtn.Click += async (_, _) => await TriggerSummonAsync("roundtable");
         _clearBtn.Click += (_, _) =>
@@ -523,13 +532,51 @@ internal sealed class PixelCrewForm : Form
         }
     }
 
+    private async Task ExecuteAssignmentAsync()
+    {
+        string notice = _inputBox.Text.Trim();
+        string? noticePath = null;
+        if (notice.Length == 0)
+        {
+            using var picker = new OpenFileDialog
+            {
+                Title = "选择 Proteus 作业通知",
+                Filter = "作业通知 (*.docx;*.txt;*.md)|*.docx;*.txt;*.md",
+                CheckFileExists = true,
+                RestoreDirectory = true
+            };
+            if (picker.ShowDialog(this) != DialogResult.OK) return;
+            noticePath = picker.FileName;
+        }
+
+        _executeBtn.Enabled = false;
+        _executeBtn.Text = "GPT 执行中…";
+        _chatStatus.Text = "正在提交后台作业，进度会回到圆桌。";
+        _inputBox.Clear();
+        try
+        {
+            var result = await Task.Run(() => CrewChatBus.ExecuteAssignmentAsync(notice, noticePath));
+            if (IsDisposed) return;
+            _chatStatus.Text = result.message;
+            if (!result.ok && _inputBox.TextLength == 0) _inputBox.Text = notice;
+        }
+        finally
+        {
+            if (!IsDisposed)
+            {
+                _executeBtn.Text = "交给 GPT 执行";
+                _executeBtn.Enabled = true;
+            }
+        }
+    }
+
     private void RefreshChatMessages()
     {
         var msgs = CrewChatBus.GetMessages(80, _lastRenderedId);
         if (msgs.Count == 0)
         {
             if (_chatBox.TextLength == 0)
-                AppendStyled("系统", "选择上方项目目录后，直接发消息并点 🟢 @GPT / 🔵 @DeepSeek / 🔥 圆桌互怼，反重力可通过 MCP 同步加入！", Color.FromArgb(148, 163, 184));
+                AppendStyled("系统", "发 Proteus 作业时，把通知粘贴到输入框后点「交给 GPT 执行」。讨论可用 @GPT 回复或 @DeepSeek。", Color.FromArgb(148, 163, 184));
             return;
         }
         foreach (var m in msgs)

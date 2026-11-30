@@ -132,6 +132,35 @@ internal static class Win32
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+
+    public static bool TryGetNativeWindowRect(IntPtr hwnd, out RECT rect)
+    {
+        rect = default;
+        var context = GetWindowDpiAwarenessContext(hwnd);
+        if (context == IntPtr.Zero) return false;
+        var previous = SetThreadDpiAwarenessContext(context);
+        if (previous == IntPtr.Zero) return false;
+        try { return GetWindowRect(hwnd, out rect); }
+        finally { SetThreadDpiAwarenessContext(previous); }
+    }
+
+    public static POINT ToNativeWindowPoint(IntPtr hwnd, POINT point)
+    {
+        if (!GetWindowRect(hwnd, out var physical) || physical.Width <= 0 || physical.Height <= 0 ||
+            !TryGetNativeWindowRect(hwnd, out var native) || native.Width <= 0 || native.Height <= 0)
+            return point;
+        return new POINT
+        {
+            X = (int)Math.Round(point.X * (double)native.Width / physical.Width),
+            Y = (int)Math.Round(point.Y * (double)native.Height / physical.Height)
+        };
+    }
+
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool SetWindowPos(
         IntPtr hWnd,

@@ -30,7 +30,7 @@ internal sealed record BackgroundActionResult(
 /// </summary>
 internal static class BackgroundInteractor
 {
-    public static List<UiaNodeInfo> InspectTree(IntPtr hwnd, int maxDepth = 5, int maxNodes = 120)
+    public static List<UiaNodeInfo> InspectTree(IntPtr hwnd, int maxDepth = 5, int maxNodes = 120, bool includeValues = true)
     {
         var nodes = new List<UiaNodeInfo>();
         if (hwnd == IntPtr.Zero || !Win32.IsWindow(hwnd)) return nodes;
@@ -46,7 +46,7 @@ internal static class BackgroundInteractor
         }
 
         int counter = 0;
-        Walk(root, 0, maxDepth, maxNodes, ref counter, nodes);
+        Walk(root, 0, maxDepth, maxNodes, ref counter, nodes, includeValues);
         return nodes;
     }
 
@@ -56,7 +56,8 @@ internal static class BackgroundInteractor
         int maxDepth,
         int maxNodes,
         ref int counter,
-        List<UiaNodeInfo> output)
+        List<UiaNodeInfo> output,
+        bool includeValues)
     {
         if (depth > maxDepth || output.Count >= maxNodes) return;
 
@@ -73,10 +74,14 @@ internal static class BackgroundInteractor
             if (el.TryGetCurrentPattern(InvokePattern.Pattern, out _)) patterns.Add("Invoke");
             if (el.TryGetCurrentPattern(TogglePattern.Pattern, out _)) patterns.Add("Toggle");
             if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out _)) patterns.Add("Select");
-            if (el.TryGetCurrentPattern(ValuePattern.Pattern, out object? valObj) && valObj is ValuePattern vp)
+            if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out _)) patterns.Add("ExpandCollapse");
+            if (el.TryGetCurrentPattern(RangeValuePattern.Pattern, out _)) patterns.Add("RangeValue");
+            if (el.TryGetCurrentPattern(ScrollPattern.Pattern, out _)) patterns.Add("Scroll");
+            if (!cur.IsPassword && el.TryGetCurrentPattern(ValuePattern.Pattern, out object? valObj) && valObj is ValuePattern vp)
             {
                 patterns.Add("Value");
-                try { value = vp.Current.Value ?? string.Empty; } catch { }
+                if (includeValues)
+                    try { value = vp.Current.Value ?? string.Empty; } catch { }
             }
 
             bool interesting = depth == 0 ||
@@ -110,7 +115,7 @@ internal static class BackgroundInteractor
             var child = walker.GetFirstChild(el);
             while (child is not null && output.Count < maxNodes)
             {
-                Walk(child, depth + 1, maxDepth, maxNodes, ref counter, output);
+                Walk(child, depth + 1, maxDepth, maxNodes, ref counter, output, includeValues);
                 child = walker.GetNextSibling(child);
             }
         }

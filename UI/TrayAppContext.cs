@@ -62,6 +62,8 @@ internal sealed class TrayAppContext : ApplicationContext
 
         _apiServer = new LocalApiServer(_stage, port, RunOnUiThread);
         _apiServer.Start();
+        CrewChatBus.SetAssignmentPort(port);
+        _stage.StateChanged += () => { if (_stage.PanicLocked) CrewChatBus.CancelAssignment(); };
         _mobilePipeline = new WorkflowPipelineEngine(_stage, _mobileCdp);
         // Mobile remote server is OFF by default for minimal attack surface; user opts in from Tray menu!
         _mobileServer = new MobileRemoteServer(_stage, _apiServer.StopReflex, RunOnUiThread, port + 1, args => _mobilePipeline.ExecuteAsync(args));
@@ -404,6 +406,7 @@ internal sealed class TrayAppContext : ApplicationContext
 
     protected override void ExitThreadCore()
     {
+        CrewChatBus.CancelAssignment();
         Win32.UnregisterHotKey(_hotkeyWindow.Handle, HOTKEY_STAGE);
         Win32.UnregisterHotKey(_hotkeyWindow.Handle, HOTKEY_RECALL);
         Win32.UnregisterHotKey(_hotkeyWindow.Handle, HOTKEY_PIP);

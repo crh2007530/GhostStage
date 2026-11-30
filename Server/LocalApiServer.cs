@@ -519,7 +519,7 @@ internal sealed class LocalApiServer : IDisposable
         return BackgroundInteractor.ClickElement(hwnd, nameContains, automationId, relX, relY);
     }
 
-    private (int statusCode, object body) ExecuteComputerUseJson(JsonElement root)
+    private (int statusCode, object body) ExecuteComputerUseJson(JsonElement root, bool rejectBlackFrame = false)
     {
         IntPtr hwnd = ResolveTargetHwnd(root);
         string action = root.TryGetProperty("action", out var actEl) ? (actEl.GetString() ?? "screenshot").ToLowerInvariant() : "screenshot";
@@ -527,9 +527,9 @@ internal sealed class LocalApiServer : IDisposable
 
         if (action == "screenshot")
         {
-            var png = _stage.CaptureWindowPng(hwnd);
+            var png = _stage.CaptureWindowPng(hwnd, rejectBlackFrame);
             if (png is null)
-                return (404, new { ok = false, action, message = "Failed to capture window screenshot." });
+                return (404, new { ok = false, action, message = "No usable screenshot. List windows again before retrying." });
             return (200, new
             {
                 ok = true,
@@ -562,7 +562,7 @@ internal sealed class LocalApiServer : IDisposable
         if (returnShot && res.Ok)
         {
             Thread.Sleep(80);
-            var png = _stage.CaptureWindowPng(hwnd);
+            var png = _stage.CaptureWindowPng(hwnd, rejectBlackFrame);
             if (png is not null) shotB64 = Convert.ToBase64String(png);
         }
 
@@ -721,8 +721,47 @@ internal sealed class LocalApiServer : IDisposable
         string lower = target.ToLowerInvariant();
         string routedEngine;
         object result;
+        string action = root.TryGetProperty("action", out var requestedAction) ? requestedAction.GetString()?.ToLowerInvariant() ?? "" : "";
+        bool visual = root.TryGetProperty("allowVisual", out var allow) && allow.ValueKind == JsonValueKind.True;
+        bool success = true;
 
-        if (lower.StartsWith("http://") || lower.StartsWith("https://") || lower is "chrome" or "edge" or "browser")
+        if ((action is "run" or "run_and_save" or "replay") && !root.TryGetProperty("hwnd", out _) &&
+            target.Length > 0 && lower != "file_automation")
+        {
+            var candidates = _stage.ListStagedWindows().Where(window =>
+                window.ProcessName.Equals(target, StringComparison.OrdinalIgnoreCase) ||
+                window.Title.Equals(target, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            if (candidates.Length != 1)
+                return new { ok = false, reason = "target_not_unique",
+                    message = "No unique staged application matched. Pass an explicit HWND or a unique staged application name." };
+            var arguments = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(root)!;
+            arguments["hwnd"] = JsonSerializer.SerializeToElement(candidates[0].Hwnd.ToInt64());
+            root = JsonSerializer.SerializeToElement(arguments);
+        }
+
+        if (!visual && (action is "screenshot" or "click" or "drag" or "move" or "type" or "scroll" or "keypress" or "double_click" or "hold_key"))
+            return new { ok = false, reason = "visual_or_coordinate_action_required", message = "Use API calls or a verified ui_workflow. Visual dispatch requires allowVisual=true." };
+        if (lower == "native_recipe")
+        {
+            routedEngine = "native_recipe";
+            (success, result) = await NativeRecipe.RunAsync(root, _cts.Token);
+        }
+        else if (lower is "blender" or "blender_workflow")
+        {
+            routedEngine = "blender_workflow";
+            (success, result) = await BlenderWorkflow.RunAsync(root, _cts.Token);
+        }
+        else if (action is "zip_files" or "resize_image" or "video_to_mp4" || lower == "file_automation")
+        {
+            routedEngine = "file_automation";
+            (success, result) = await FileAutomation.ExecuteAsync(root, _cts.Token);
+        }
+        else if ((action is "run" or "run_and_save" or "replay") && root.TryGetProperty("hwnd", out _))
+        {
+            routedEngine = "ui_workflow";
+            (success, result) = await SemanticWorkflow.RunAsync(_stage, root, _cts.Token);
+        }
+        else if (lower.StartsWith("http://") || lower.StartsWith("https://") || lower is "chrome" or "edge" or "browser" or "browser_cdp")
         {
             routedEngine = "browser_cdp";
             result = await ExecuteBrowserJsonAsync(root);
@@ -745,21 +784,39 @@ internal sealed class LocalApiServer : IDisposable
         else if (lower.Contains("proteus") || lower == "pds")
         {
             routedEngine = "proteus_control";
-            result = ExecuteProteusJson(root);
+            if (action == "run_rc_workflow")
+                (success, result) = await ProteusReplay.RunAsync(_stage,
+                    root.TryGetProperty("rebuild", out var rebuild) && rebuild.ValueKind == JsonValueKind.True, _cts.Token);
+            else result = ExecuteProteusJson(root);
         }
         else if (lower.Contains("solidworks") || lower == "sw")
         {
             routedEngine = "solidworks";
             result = ExecuteSolidWorksJson(root);
         }
-        else
+        else if (visual)
         {
             routedEngine = "computer_use";
             result = ExecuteComputerUseJson(root).body;
         }
+        else if (root.TryGetProperty("hwnd", out var hwnd) && hwnd.TryGetInt64(out long window))
+        {
+            routedEngine = "inspect_window_uia";
+            var nodes = BackgroundInteractor.InspectTree(new IntPtr(window));
+            success = nodes.Any(node => node.Patterns.Length > 0);
+            result = new { ok = success, nodes, message = success ? "Use these selectors in ui_workflow." : "No supported controls were exposed." };
+        }
+        else
+        {
+            return new { ok = false, reason = "no_code_route", message = "Discover the app and pass its HWND for control inspection, or select an application API." };
+        }
 
-        ActivityLog.Record("SmartRoute", routedEngine, true, $"target='{target}'");
-        return new { ok = true, routedEngine, result };
+        var routedResult = JsonSerializer.SerializeToElement(result, JsonOpts);
+        if (routedResult.ValueKind == JsonValueKind.Object && routedResult.TryGetProperty("ok", out var routedOk)
+            && routedOk.ValueKind == JsonValueKind.False)
+            success = false;
+        ActivityLog.Record("SmartRoute", routedEngine, success, $"target='{target}'");
+        return new { ok = success, routedEngine, result };
     }
 
     private static async Task<object> ExecuteCrewChatJsonAsync(JsonElement root)
@@ -767,6 +824,7 @@ internal sealed class LocalApiServer : IDisposable
         string action = root.TryGetProperty("action", out var a) ? (a.GetString() ?? "read").Trim().ToLowerInvariant() : "read";
         string sender = root.TryGetProperty("sender", out var s) ? (s.GetString() ?? "User") : "User";
         string text = root.TryGetProperty("text", out var t) ? (t.GetString() ?? string.Empty) : string.Empty;
+        string taskId = root.TryGetProperty("taskId", out var id) ? (id.GetString() ?? string.Empty) : string.Empty;
         int limit = root.TryGetProperty("limit", out var l) && l.TryGetInt32(out int lv) ? lv : 40;
         long sinceId = root.TryGetProperty("sinceId", out var si) && si.TryGetInt64(out long siv) ? siv : 0;
 
@@ -811,11 +869,18 @@ internal sealed class LocalApiServer : IDisposable
                 var r = await CrewChatBus.SummonDeepSeekAsync(text);
                 return new { r.ok, r.message, reply = r.reply, markdownBoard = CrewChatBus.MarkdownBoardPath };
             }
+            case "assignment_progress":
+                return new { ok = CrewChatBus.ReportAssignmentProgress(taskId, text) };
+            case "assignment_report":
+            {
+                var r = await CrewChatBus.DraftAssignmentReportAsync(taskId, text);
+                return new { r.ok, r.message, reply = r.reply };
+            }
             case "roundtable":
             case "debate":
                 return await CrewChatBus.RunRoundtableAsync(text);
             default:
-                return new { ok = false, message = $"Unknown crew_chat action '{action}'. Supported: read, post, clear, summon_gpt, summon_deepseek, roundtable." };
+                return new { ok = false, message = $"Unknown crew_chat action '{action}'. Supported: read, post, clear, summon_gpt, summon_deepseek, roundtable, assignment_progress, assignment_report." };
         }
     }
 
@@ -852,6 +917,144 @@ internal sealed class LocalApiServer : IDisposable
                         name = "list_windows",
                         description = "List visible Windows desktop windows and whether they are staged in GhostStage.",
                         inputSchema = new { type = "object", properties = new { } }
+                    },
+                    new
+                    {
+                        name = "discover_apps",
+                        description = "Discover installed, Start menu and open applications without launching them. Returns suggested automation tools.",
+                        inputSchema = new
+                        {
+                            type = "object",
+                            properties = new { filter = new { type = "string" }, scanPortable = new { type = "boolean" }, probeOpenWindows = new { type = "boolean" },
+                                resolveLaunchers = new { type = "boolean", description = "Resolve app-package manifests, Start shortcuts, and MSI component paths without launching apps." } }
+                        }
+                    },
+                    new
+                    {
+                        name = "prepare_window",
+                        description = "Assess an unfamiliar Windows window without sending input. Reuse or create its local control profile and return candidate native operations and coverage gaps.",
+                        inputSchema = new
+                        {
+                            type = "object", required = new[] { "hwnd" },
+                            properties = new { hwnd = new { type = "integer" }, refresh = new { type = "boolean" } }
+                        }
+                    },
+                    new
+                    {
+                        name = "scan_window_controls",
+                        description = "Read the target window's UI Automation controls, window-relative bounds, and native menus. Optionally save stable selectors in a local profile. No input, activation, screenshot, or control values.",
+                        inputSchema = new
+                        {
+                            type = "object",
+                            required = new[] { "hwnd" },
+                            properties = new { hwnd = new { type = "integer" }, maxDepth = new { type = "integer" }, maxNodes = new { type = "integer" },
+                                saveProfile = new { type = "string" } }
+                        }
+                    },
+                    new
+                    {
+                        name = "query_window_control_profile",
+                        description = "Look up recorded controls and coordinates without re-scanning or interacting with any window. Profile control IDs are usable with ui_workflow on a matching staged target.",
+                        inputSchema = new
+                        {
+                            type = "object", required = new[] { "profile" },
+                            properties = new { profile = new { type = "string" }, query = new { type = "string" },
+                                controlId = new { type = "integer" }, offset = new { type = "integer" }, limit = new { type = "integer" } }
+                        }
+                    },
+                    new
+                    {
+                        name = "scan_app_resources",
+                        description = "Read compiled Win32 menu and dialog resources from an executable or resource module without launching it.",
+                        inputSchema = new { type = "object", required = new[] { "path" }, properties = new { path = new { type = "string" } } }
+                    },
+                    new
+                    {
+                        name = "native_recipe",
+                        description = "Run and verify a bundled app command-line workflow in a new disposable output folder. No UI or arbitrary command input.",
+                        inputSchema = new
+                        {
+                            type = "object",
+                            required = new[] { "recipe", "executable", "outputRoot" },
+                            properties = new { recipe = new { type = "string", @enum = NativeRecipe.Recipes },
+                                executable = new { type = "string" }, outputRoot = new { type = "string" } }
+                        }
+                    },
+                    new
+                    {
+                        name = "multisim_workflow",
+                        description = "Verify and replay a 5 V divider in isolated NI Multisim 14.3. The project modes build an editable .ms14, save and reopen it in Multisim, verify its connection report and simulate the reopened design's topology.",
+                        inputSchema = new
+                        {
+                            type = "object",
+                            required = new[] { "action", "name", "outputRoot" },
+                            properties = new { action = new { type = "string", @enum = new[] { "run_and_save", "replay", "run_project_and_save", "replay_project" } },
+                                name = new { type = "string" }, outputRoot = new { type = "string" } }
+                        }
+                    },
+                    new
+                    {
+                        name = "office_document_workflow",
+                        description = "Create a sample Excel workbook, Word document, or PowerPoint presentation; close and reopen it in the original Office app to verify its contents; save and replay the verified workflow. Runs without a visible document window.",
+                        inputSchema = new
+                        {
+                            type = "object",
+                            required = new[] { "action", "name", "output" },
+                            properties = new { action = new { type = "string", @enum = new[] { "run_and_save", "replay" } },
+                                name = new { type = "string" }, output = new { type = "string" },
+                                app = new { type = "string", @enum = new[] { "excel", "word", "powerpoint" },
+                                    description = "Required for run_and_save. Replay uses the app stored with the workflow." } }
+                        }
+                    },
+                    new
+                    {
+                        name = "blender_workflow",
+                        description = "Create a new Blender scene and reopen it to verify animation, mesh, and material using Blender's background Python API.",
+                        inputSchema = new
+                        {
+                            type = "object",
+                            required = new[] { "action", "executable", "output" },
+                            properties = new { action = new { type = "string", @enum = new[] { "verify_scene" } },
+                                executable = new { type = "string" }, output = new { type = "string" } }
+                        }
+                    },
+                    new
+                    {
+                        name = "ui_workflow",
+                        description = "Run, save or replay verified UI Automation actions on a staged window. No screenshots or coordinate input.",
+                        inputSchema = new
+                        {
+                            type = "object",
+                            required = new[] { "action", "name", "hwnd" },
+                            properties = new
+                            {
+                                action = new { type = "string", description = "run, run_and_save or replay" },
+                                name = new { type = "string" },
+                                hwnd = new { type = "integer" },
+                                profile = new { type = "string", description = "Saved control profile when referencing target.controlId instead of an exact selector." },
+                                steps = new
+                                {
+                                    type = "array",
+                                    description = "Actions: set_value, invoke, toggle, select, expand, collapse, set_range, scroll, wait. Targets use automationId or exact name and controlType. expect uses target, property (present/value/selected/toggle/enabled/name/expanded/range/scroll_horizontal/scroll_vertical) and value."
+                                }
+                            }
+                        }
+                    },
+                    new
+                    {
+                        name = "file_automation",
+                        description = "Run verified local file operations with no app window or screenshots. Supports zip_files, resize_image, video_to_mp4 and replay. Outputs are never overwritten.",
+                        inputSchema = new
+                        {
+                            type = "object", required = new[] { "action", "output" },
+                            properties = new
+                            {
+                                action = new { type = "string" }, input = new { type = "string" },
+                                inputs = new { type = "array", items = new { type = "string" } },
+                                output = new { type = "string" }, width = new { type = "integer" },
+                                saveAs = new { type = "string" }, name = new { type = "string" }
+                            }
+                        }
                     },
                     new
                     {
@@ -1049,7 +1252,7 @@ internal sealed class LocalApiServer : IDisposable
                     new
                     {
                         name = "smart_dispatch",
-                        description = "Unified intelligent router: specify target (URL / .xlsx / .docx / .uvprojx / proteus / solidworks / window title) and GhostStage automatically dispatches to the fastest zero-hijack engine.",
+                        description = "Route to an application API, verified file operation or UI Automation workflow. Unknown targets never fall back to images or coordinates unless allowVisual=true.",
                         inputSchema = new
                         {
                             type = "object",
@@ -1060,7 +1263,16 @@ internal sealed class LocalApiServer : IDisposable
                                 action = new { type = "string" },
                                 filePath = new { type = "string" },
                                 projectPath = new { type = "string" },
-                                url = new { type = "string" }
+                                url = new { type = "string" },
+                                hwnd = new { type = "integer" },
+                                name = new { type = "string" },
+                                steps = new { type = "array" },
+                                input = new { type = "string" },
+                                inputs = new { type = "array", items = new { type = "string" } },
+                                output = new { type = "string" },
+                                width = new { type = "integer" },
+                                saveAs = new { type = "string" },
+                                allowVisual = new { type = "boolean" }
                             }
                         }
                     },
@@ -1083,7 +1295,7 @@ internal sealed class LocalApiServer : IDisposable
                     new
                     {
                         name = "proteus_control",
-                        description = "Silent zero-hijack Proteus 8 simulation control (status, play, stop, pause, step, restart_sim, schematic, pick_parts, zoom_all).",
+                        description = "Silent Proteus 8 control. run_rc_workflow builds and verifies a 1 kHz / 2 kHz RC circuit on an isolated desktop. Other actions: status, new_project, open_project, save_project, save_project_as, start_sim, stop_sim, play, stop, pause, step, restart_sim, schematic, pick_parts, zoom_all.",
                         inputSchema = new
                         {
                             type = "object",
@@ -1091,7 +1303,8 @@ internal sealed class LocalApiServer : IDisposable
                             properties = new
                             {
                                 action = new { type = "string" },
-                                hwnd = new { type = "integer" }
+                                hwnd = new { type = "integer" },
+                                rebuild = new { type = "boolean", description = "For run_rc_workflow, rebuild the circuit from a blank project instead of reusing the verified schematic." }
                             }
                         }
                     },
@@ -1137,12 +1350,17 @@ internal sealed class LocalApiServer : IDisposable
                     new
                     {
                         name = "capture_staged_window",
-                        description = "Silently capture a PNG screenshot of a background/staged window without stealing focus.",
+                        description = "Silently capture a PNG screenshot without stealing focus. With taskId and fileName, also save a Proteus waveform in the active assignment folder.",
                         inputSchema = new
                         {
                             type = "object",
                             required = new[] { "hwnd" },
-                            properties = new { hwnd = new { type = "integer" } }
+                            properties = new
+                            {
+                                hwnd = new { type = "integer" },
+                                taskId = new { type = "string", description = "Active GPT assignment ID" },
+                                fileName = new { type = "string", description = "波形_1kHz.png or 波形_2kHz.png" }
+                            }
                         }
                     },
                     new
@@ -1172,9 +1390,10 @@ internal sealed class LocalApiServer : IDisposable
                             required = new[] { "action" },
                             properties = new
                             {
-                                action = new { type = "string", description = "read | post | clear | summon_gpt | summon_deepseek | roundtable" },
+                                action = new { type = "string", description = "read | post | clear | summon_gpt | summon_deepseek | roundtable | assignment_progress | assignment_report" },
                                 sender = new { type = "string", description = "Sender name when action=post (e.g. Antigravity, GPT, DeepSeek, User)" },
-                                text = new { type = "string", description = "Message text (for post) or topic/instruction (for summon/roundtable)" },
+                                text = new { type = "string", description = "Message, instruction, assignment progress, or measured evidence for DeepSeek" },
+                                taskId = new { type = "string", description = "Active GPT assignment ID for assignment_progress or assignment_report" },
                                 limit = new { type = "integer", description = "Max messages to return when action=read" },
                                 sinceId = new { type = "integer", description = "Only return messages with id > sinceId" }
                             }
@@ -1202,7 +1421,7 @@ internal sealed class LocalApiServer : IDisposable
                     }
                 }
             },
-            "tools/call" => await HandleMcpToolCallAsync(root.GetProperty("params")),
+            "tools/call" => await HandleMcpToolCallAsync(root.GetProperty("params"), req.Headers["X-GhostStage-Assignment"]),
             _ => null
         };
 
@@ -1227,14 +1446,42 @@ internal sealed class LocalApiServer : IDisposable
             || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task<object> HandleMcpToolCallAsync(JsonElement parameters)
+    private async Task<object> HandleMcpToolCallAsync(JsonElement parameters, string? assignmentId)
     {
         string name = parameters.GetProperty("name").GetString() ?? string.Empty;
         var args = parameters.TryGetProperty("arguments", out var a) ? a : default;
 
+        uint assignmentPid = assignmentId is null ? 0 : CrewChatBus.GetAssignmentProteusProcessId(assignmentId);
+        if (assignmentPid != 0 && !_stage.PanicLocked &&
+            name is "list_windows" or "capture_staged_window" or "computer_use" or "proteus_control")
+        {
+            await RefreshAssignmentProteusWindowAsync(assignmentPid);
+            assignmentPid = CrewChatBus.GetAssignmentProteusProcessId(assignmentId!);
+        }
+        if (assignmentId is not null && assignmentPid != 0 && name == "proteus_control" &&
+            args.ValueKind == JsonValueKind.Object && !args.TryGetProperty("hwnd", out _))
+        {
+            IntPtr main = CrewChatBus.FindProteusMainWindow(assignmentPid);
+            if (main != IntPtr.Zero)
+            {
+                var arguments = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(args)!;
+                arguments["hwnd"] = JsonSerializer.SerializeToElement(main.ToInt64());
+                args = JsonSerializer.SerializeToElement(arguments);
+            }
+        }
+        if (assignmentId is not null && !AllowsAssignmentTool(assignmentId, assignmentPid, name, args))
+        {
+            ActivityLog.Record("Proteus", "assignment_scope", false,
+                $"Task {assignmentId}, assigned PID {assignmentPid}, tool {name}, requested HWND {ResolveTargetHwnd(args).ToInt64()}.");
+            return new { isError = true, content = new[] { new { type = "text",
+                text = assignmentPid == 0 ? "Assignment is inactive." :
+                    "Action is outside the assigned Proteus window scope. Re-list Proteus windows and pass the integer hwnd for the live main window or an owned dialog." } } };
+        }
+
         // Unified Panic Stop gate for all state-mutating MCP tools
         bool isReadOnlyTool = name is "list_windows" or "inspect_window_uia" or "capture_staged_window"
-            or "get_firewall_stats" or "recall_window";
+            or "get_firewall_stats" or "recall_window" or "discover_apps" or "scan_window_controls" or "scan_app_resources"
+            or "query_window_control_profile" or "prepare_window";
         if (_stage.PanicLocked && !isReadOnlyTool)
         {
             return new { isError = true, content = new[] { new { type = "text", text = "GhostStage is panic-locked. Unlock locally via Ctrl+Alt+Esc or the Tray Control Panel." } } };
@@ -1242,6 +1489,94 @@ internal sealed class LocalApiServer : IDisposable
 
         switch (name)
         {
+            case "discover_apps":
+            {
+                var inventory = await ApplicationInventory.DiscoverAsync(_stage, args, _cts.Token);
+                return new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(inventory, JsonOpts) } } };
+            }
+            case "prepare_window":
+            {
+                var hwnd = IntPtr.Zero;
+                var refresh = false;
+                if (args.ValueKind == JsonValueKind.Object)
+                {
+                    if (args.TryGetProperty("hwnd", out var handle) && handle.ValueKind == JsonValueKind.Number && handle.TryGetInt64(out var id)) hwnd = new IntPtr(id);
+                    refresh = args.TryGetProperty("refresh", out var force) && force.ValueKind == JsonValueKind.True;
+                }
+                bool staged = _stage.ListStagedWindows().Any(window => window.Hwnd == hwnd);
+                var (ok, result) = await WindowCompatibility.PrepareAsync(hwnd, refresh, staged, _cts.Token);
+                return new { isError = !ok, content = new[] { new { type = "text", text = JsonSerializer.Serialize(result, JsonOpts) } } };
+            }
+            case "scan_window_controls":
+            {
+                var hwnd = IntPtr.Zero;
+                int depth = 24;
+                int nodes = 600;
+                string? profile = null;
+                if (args.ValueKind == JsonValueKind.Object)
+                {
+                    if (args.TryGetProperty("hwnd", out var handle) && handle.ValueKind == JsonValueKind.Number && handle.TryGetInt64(out long id)) hwnd = new IntPtr(id);
+                    if (args.TryGetProperty("maxDepth", out var maxDepth) && maxDepth.ValueKind == JsonValueKind.Number && maxDepth.TryGetInt32(out int d)) depth = d;
+                    if (args.TryGetProperty("maxNodes", out var maxNodes) && maxNodes.ValueKind == JsonValueKind.Number && maxNodes.TryGetInt32(out int n)) nodes = n;
+                    if (args.TryGetProperty("saveProfile", out var save) && save.ValueKind == JsonValueKind.String) profile = save.GetString();
+                }
+                var (ok, result) = await WindowControlScan.ScanAsync(hwnd, depth, nodes, _cts.Token, profile);
+                return new { isError = !ok, content = new[] { new { type = "text", text = JsonSerializer.Serialize(result, JsonOpts) } } };
+            }
+            case "query_window_control_profile":
+            {
+                string? ReadString(string key) => args.ValueKind == JsonValueKind.Object && args.TryGetProperty(key, out var v)
+                    && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+                int? ReadInt(string key) => args.ValueKind == JsonValueKind.Object && args.TryGetProperty(key, out var v)
+                    && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int value) ? value : null;
+                try
+                {
+                    object result = ControlProfile.Query(ReadString("profile") ?? "", ReadString("query"), ReadInt("controlId"),
+                        ReadInt("offset") ?? 0, ReadInt("limit") ?? 80);
+                    return new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(result, JsonOpts) } } };
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException)
+                {
+                    return new { isError = true, content = new[] { new { type = "text", text = JsonSerializer.Serialize(new { ok = false, message = ex.Message }, JsonOpts) } } };
+                }
+            }
+            case "scan_app_resources":
+            {
+                string path = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("path", out var value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetString() ?? "" : "";
+                var (ok, result) = PeControlResources.Scan(path);
+                return new { isError = !ok, content = new[] { new { type = "text", text = JsonSerializer.Serialize(result, JsonOpts) } } };
+            }
+            case "native_recipe":
+            {
+                var (ok, result) = await NativeRecipe.RunAsync(args, _cts.Token);
+                return new { isError = !ok, content = new[] { new { type = "text", text = JsonSerializer.Serialize(result, JsonOpts) } } };
+            }
+            case "office_document_workflow":
+            {
+                var (ok, result) = await OfficeDocumentWorkflow.RunAsync(args, _cts.Token);
+                return new { isError = !ok, content = new[] { new { type = "text", text = JsonSerializer.Serialize(result, JsonOpts) } } };
+            }
+            case "multisim_workflow":
+            {
+                var (ok, result) = await MultisimWorkflow.RunAsync(_stage, args, _cts.Token);
+                return new { isError = !ok, content = new[] { new { type = "text", text = JsonSerializer.Serialize(result, JsonOpts) } } };
+            }
+            case "blender_workflow":
+            {
+                var (ok, result) = await BlenderWorkflow.RunAsync(args, _cts.Token);
+                return new { isError = !ok, content = new[] { new { type = "text", text = JsonSerializer.Serialize(result, JsonOpts) } } };
+            }
+            case "ui_workflow":
+            {
+                var (ok, result) = await SemanticWorkflow.RunAsync(_stage, args, _cts.Token);
+                return new { isError = !ok, content = new[] { new { type = "text", text = JsonSerializer.Serialize(result, JsonOpts) } } };
+            }
+            case "file_automation":
+            {
+                var (ok, result) = await FileAutomation.ExecuteAsync(args, _cts.Token);
+                return new { isError = !ok, content = new[] { new { type = "text", text = JsonSerializer.Serialize(result, JsonOpts) } } };
+            }
             case "run_pipeline":
             {
                 var r = await _pipeline.ExecuteAsync(args);
@@ -1305,6 +1640,15 @@ internal sealed class LocalApiServer : IDisposable
             {
                 if (_stage.PanicLocked)
                     return new { isError = true, content = new[] { new { type = "text", text = "GhostStage is panic-locked." } } };
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("action", out var action)
+                    && action.GetString() == "run_rc_workflow")
+                {
+                    if (assignmentId is not null)
+                        return new { isError = true, content = new[] { new { type = "text", text = "This workflow creates its own isolated Proteus instance." } } };
+                    bool rebuild = args.TryGetProperty("rebuild", out var force) && force.ValueKind == JsonValueKind.True;
+                    var (ok, result) = await ProteusReplay.RunAsync(_stage, rebuild, _cts.Token);
+                    return new { isError = !ok, content = new[] { new { type = "text", text = JsonSerializer.Serialize(result, JsonOpts) } } };
+                }
                 var json = JsonSerializer.Serialize(ExecuteProteusJson(args), JsonOpts);
                 return new { content = new[] { new { type = "text", text = json } } };
             }
@@ -1331,7 +1675,11 @@ internal sealed class LocalApiServer : IDisposable
             }
             case "list_windows":
             {
-                var json = JsonSerializer.Serialize(_stage.ListDesktopWindows(), JsonOpts);
+                var windows = _stage.ListDesktopWindows();
+                if (assignmentId is not null)
+                    windows = windows.Where(w => w.ProcessId == assignmentPid
+                        && w.ProcessName.Equals("PDS", StringComparison.OrdinalIgnoreCase)).ToList();
+                var json = JsonSerializer.Serialize(windows, JsonOpts);
                 return new { content = new[] { new { type = "text", text = json } } };
             }
             case "stage_window":
@@ -1356,7 +1704,7 @@ internal sealed class LocalApiServer : IDisposable
             }
             case "computer_use":
             {
-                var (statusCode, body) = ExecuteComputerUseJson(args);
+                var (statusCode, body) = ExecuteComputerUseJson(args, rejectBlackFrame: assignmentId is not null);
                 var json = JsonSerializer.Serialize(body, JsonOpts);
                 return new { isError = statusCode >= 400, content = new[] { new { type = "text", text = json } } };
             }
@@ -1370,16 +1718,28 @@ internal sealed class LocalApiServer : IDisposable
             case "capture_staged_window":
             {
                 var hwnd = ResolveTargetHwnd(args);
-                var png = _stage.CaptureWindowPng(hwnd);
-                if (png is null)
-                    return new { isError = true, content = new[] { new { type = "text", text = "Capture failed." } } };
-                return new
+                bool save = args.TryGetProperty("fileName", out var fileName);
+                if (save)
                 {
-                    content = new object[]
-                    {
-                        new { type = "image", data = Convert.ToBase64String(png), mimeType = "image/png" }
-                    }
+                    if (_stage.PanicLocked || !IsStagedProteusProcess(hwnd))
+                        return new { isError = true, content = new[] { new { type = "text", text = "Assignment capture requires a staged Proteus process." } } };
+                }
+                var png = _stage.CaptureWindowPng(hwnd, rejectBlackFrame: save || assignmentId is not null);
+                if (png is null)
+                    return new { isError = true, content = new[] { new { type = "text", text = "No usable screenshot. List windows again before retrying." } } };
+                var content = new List<object>
+                {
+                    new { type = "image", data = Convert.ToBase64String(png), mimeType = "image/png" }
                 };
+                if (save)
+                {
+                    string taskId = args.TryGetProperty("taskId", out var id) ? id.GetString() ?? "" : "";
+                    string? savedPath = CrewChatBus.SaveAssignmentWaveform(taskId, fileName.GetString() ?? "", png);
+                    if (savedPath is null)
+                        return new { isError = true, content = new[] { new { type = "text", text = "Unknown assignment or waveform name, or destination already exists." } } };
+                    content.Add(new { type = "text", text = $"Saved: {savedPath}" });
+                }
+                return new { content };
             }
             case "get_firewall_stats":
             {
@@ -1395,6 +1755,42 @@ internal sealed class LocalApiServer : IDisposable
             default:
                 return new { isError = true, content = new[] { new { type = "text", text = $"Unknown tool: {name}" } } };
         }
+    }
+
+    private async Task RefreshAssignmentProteusWindowAsync(uint pid)
+    {
+        IntPtr hwnd = CrewChatBus.FindProteusMainWindow(pid);
+        if (hwnd == IntPtr.Zero ||
+            (Win32.IsWindowVisible(hwnd) && _stage.ListStagedWindows().Any(w => w.Hwnd == hwnd))) return;
+
+        bool restored = (bool)_uiInvoke(() => !_stage.PanicLocked && _stage.StageWindow(hwnd, showHidden: true).ok)!;
+        if (!restored) return;
+        ActivityLog.Record("Proteus", "recover_assignment_window", true, $"Restored the Proteus task window for PID {pid}.");
+        await Task.Delay(280);
+    }
+
+    private bool AllowsAssignmentTool(string id, uint pid, string name, JsonElement args)
+    {
+        if (pid == 0 || _stage.PanicLocked) return false;
+        if (name is "list_windows" or "get_firewall_stats") return true;
+        if (args.ValueKind != JsonValueKind.Object) return false;
+        if (name == "crew_chat")
+            return args.TryGetProperty("taskId", out var taskId) && taskId.GetString() == id
+                && args.TryGetProperty("action", out var action)
+                && action.GetString() is "assignment_progress" or "assignment_report";
+        if (name is not ("stage_window" or "inspect_window_uia" or "scan_window_controls" or "act_window" or "computer_use"
+            or "capture_staged_window" or "proteus_control")) return false;
+        if (!args.TryGetProperty("hwnd", out var target) || !target.TryGetInt64(out long hwnd)) return false;
+        var window = new IntPtr(hwnd);
+        Win32.GetWindowThreadProcessId(window, out uint windowPid);
+        return windowPid == pid && (name == "stage_window" || IsStagedProteusProcess(window));
+    }
+
+    private bool IsStagedProteusProcess(IntPtr hwnd)
+    {
+        var (pid, name) = Win32.GetProcessInfo(hwnd);
+        return name.Equals("PDS", StringComparison.OrdinalIgnoreCase)
+            && _stage.ListStagedWindows().Any(w => w.ProcessId == pid && w.ProcessName.Equals("PDS", StringComparison.OrdinalIgnoreCase));
     }
 
     private IntPtr ResolveTargetHwnd(JsonElement root)

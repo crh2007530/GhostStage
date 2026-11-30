@@ -14,12 +14,12 @@ namespace GhostStage.Server;
 /// </summary>
 internal static class McpStdioBridge
 {
-    public static async Task RunAsync(int port)
+    public static async Task RunAsync(int port, string? assignmentId = null)
     {
         string baseUrl = $"http://127.0.0.1:{port}";
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
+        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
 
-        await EnsureDaemonRunningAsync(http, baseUrl, port);
+        if (assignmentId is null) await EnsureDaemonRunningAsync(http, baseUrl, port);
 
         using var stdin = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8);
         using var stdout = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
@@ -54,6 +54,8 @@ internal static class McpStdioBridge
                 string? token = LocalAuthToken.ReadTokenFromDisk();
                 if (!string.IsNullOrEmpty(token))
                     req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                if (!string.IsNullOrEmpty(assignmentId))
+                    req.Headers.Add("X-GhostStage-Assignment", assignmentId);
                 using var resp = await http.SendAsync(req);
                 string body = await resp.Content.ReadAsStringAsync();
                 if (!string.IsNullOrWhiteSpace(body))

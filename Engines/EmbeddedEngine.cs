@@ -125,6 +125,29 @@ internal static class EmbeddedEngine
         if (hwnd == IntPtr.Zero)
             return new { ok = false, channel = "proteus-uia", message = "Proteus 8 (PDS.EXE) window is not currently open." };
 
+        int menuCommand = act switch
+        {
+            "new_project" => 0x200,
+            "open_project" => 0x202,
+            "save_project" => 0x204,
+            "save_project_as" => 0x205,
+            "pick_parts" => 0x0d0,
+            "start_sim" => 0x240,
+            "stop_sim" => 0x246,
+            _ => 0
+        };
+        if (menuCommand != 0)
+        {
+            var (_, processName) = Native.Win32.GetProcessInfo(hwnd);
+            if (!processName.Equals("PDS", StringComparison.OrdinalIgnoreCase) ||
+                !Native.Win32.GetWindowClassName(hwnd).StartsWith("LX_APPLN_", StringComparison.Ordinal))
+                return new { ok = false, message = "This action needs the main Proteus 8 window." };
+            bool posted = Native.Win32.PostMessage(hwnd, 0x0111, new IntPtr(menuCommand), IntPtr.Zero);
+            ActivityLog.Record("Proteus", act, posted, $"Queued main menu command {menuCommand:X}.");
+            return new { ok = posted, channel = "proteus-wm-command", action = act,
+                message = posted ? "Command queued. Re-list Proteus windows and verify the dialog." : "Proteus rejected the menu command." };
+        }
+
         if (act == "restart_sim")
         {
             var stopRes = BackgroundInteractor.ClickElement(hwnd, automationId: "Item 603");
@@ -141,13 +164,12 @@ internal static class EmbeddedEngine
             "pause" => "Item 602",
             "stop" => "Item 603",
             "schematic" => "Item 8511",
-            "pick_parts" => "Item 208",
             "zoom_all" => "Item 331",
             _ => null
         };
 
         if (autoId is null)
-            return new { ok = false, message = $"Unknown proteus action '{action}'. Supported: status, play, step, pause, stop, restart_sim, schematic, pick_parts, zoom_all." };
+            return new { ok = false, message = $"Unknown proteus action '{action}'. Supported: status, new_project, open_project, save_project, save_project_as, play, step, pause, stop, start_sim, stop_sim, restart_sim, schematic, pick_parts, zoom_all." };
 
         var res = BackgroundInteractor.ClickElement(hwnd, automationId: autoId);
         ActivityLog.Record("Proteus", act, res.Ok, $"{autoId} ({res.Channel})");

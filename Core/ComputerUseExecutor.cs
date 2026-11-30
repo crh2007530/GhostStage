@@ -66,8 +66,17 @@ internal sealed class ComputerUseExecutor
     {
         int rx = req.X ?? 0;
         int ry = req.Y ?? 0;
-        var (childHwnd, _) = Win32.ResolveDeepestChildAtScreenPoint(req.Hwnd, winRect.Left + rx, winRect.Top + ry);
+        var (childHwnd, clientPt) = Win32.ResolveDeepestChildAtScreenPoint(req.Hwnd, winRect.Left + rx, winRect.Top + ry);
         _lastTarget[req.Hwnd] = (rx, ry, childHwnd);
+        if (Win32.GetProcessInfo(req.Hwnd).processName.Equals("PDS", StringComparison.OrdinalIgnoreCase))
+        {
+            clientPt = Win32.ToNativeWindowPoint(childHwnd, clientPt);
+            bool posted = Win32.PostMessage(childHwnd, Win32.WM_MOUSEMOVE, IntPtr.Zero,
+                Win32.MakeLParam(clientPt.X, clientPt.Y));
+            return new(posted, "move", "proteus-wm-mousemove", posted
+                ? $"Posted Proteus pointer motion at ({rx},{ry}) without moving the physical cursor."
+                : "Proteus rejected the background pointer motion.");
+        }
         return new(true, "move", "virtual-pointer", $"Virtual pointer positioned at ({rx}, {ry}) without moving physical mouse.");
     }
 
@@ -148,6 +157,8 @@ internal sealed class ComputerUseExecutor
         }
 
         // Channel 2: Deepest child HWND background PostMessage click (zero physical mouse hijack)
+        if (Win32.GetProcessInfo(req.Hwnd).processName.Equals("PDS", StringComparison.OrdinalIgnoreCase))
+            clientPt = Win32.ToNativeWindowPoint(childHwnd, clientPt);
         IntPtr lParam = Win32.MakeLParam(clientPt.X, clientPt.Y);
         if (isRight)
         {
@@ -294,6 +305,11 @@ internal sealed class ComputerUseExecutor
         var (childHwnd, startPt) = Win32.ResolveDeepestChildAtScreenPoint(req.Hwnd, startScreenX, startScreenY);
         var endPt = new Win32.POINT { X = endScreenX, Y = endScreenY };
         Win32.ScreenToClient(childHwnd, ref endPt);
+        if (Win32.GetProcessInfo(req.Hwnd).processName.Equals("PDS", StringComparison.OrdinalIgnoreCase))
+        {
+            startPt = Win32.ToNativeWindowPoint(childHwnd, startPt);
+            endPt = Win32.ToNativeWindowPoint(childHwnd, endPt);
+        }
 
         int steps = Math.Clamp(req.Steps ?? 12, 2, 60);
         int durationMs = Math.Clamp(req.DurationMs ?? 180, 20, 3000);

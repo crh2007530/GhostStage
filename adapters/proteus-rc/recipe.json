@@ -1,0 +1,16 @@
+{
+  "canvasSize": [1543, 926],
+  "steps": [
+    {"id":"resistor", "picker":"ERJ-P06J102V", "rows":1, "select":"ERJ-P06J102V", "points":[[740,450],[790,490],[820,520],[820,520]], "placed":"ERJ-P06J102V"},
+    {"id":"capacitor", "picker":"AVX0805X7R100N", "rows":2, "select":"AVX0805X7R100N", "points":[[960,500],[990,520],[1020,520],[1020,520]], "placed":"AVX0805X7R100N"},
+    {"id":"output-wire", "points":[[861,514],[989,514]]},
+    {"id":"sine-source", "picker":"VSINE", "rows":3, "select":"VSINE", "points":[[680,500],[650,505],[620,520],[620,520]], "placed":"VSINE"},
+    {"id":"input-wire", "points":[[643,502],[797,514]]},
+    {"id":"ground", "mode":[27,378], "rows":12, "select":"GROUND", "points":[[605,660],[626,670],[642,680],[642,680]]},
+    {"id":"ground-wires", "points":[[643,579],[643,668],[1040,514],[1079,514],[1079,629],[643,629]]},
+    {"id":"oscilloscope", "mode":[27,555], "rows":13, "select":"OSCILLOSCOPE", "points":[[945,235],[980,260],[1035,275],[1035,275]]},
+    {"id":"scope-input-wire", "points":[[951,233],[707,233],[707,501]]},
+    {"id":"scope-output-wire", "points":[[951,258],[902,258],[902,514]]}
+  ],
+  "frequencies": [1000, 2000]
+}

@@ -20,7 +20,7 @@ internal sealed record CrewChatMessage(
 /// - GPT (Codex CLI) & DeepSeek (DSH CLI) can be summoned on-demand right from the chatroom or MCP,
 ///   receiving the shared transcript and posting their replies back while animating their PixelCrew HUD avatars.
 /// </summary>
-internal static class CrewChatBus
+internal static partial class CrewChatBus
 {
     private static readonly object LockObj = new();
     private static readonly List<CrewChatMessage> Messages = new();
@@ -103,7 +103,7 @@ internal static class CrewChatBus
     public static bool IsGptBusy => Volatile.Read(ref _gptBusy) != 0;
     public static bool IsDeepSeekBusy => Volatile.Read(ref _dsBusy) != 0;
 
-    public static CrewChatMessage Post(string sender, string text)
+    public static CrewChatMessage Post(string sender, string text, bool stageMentionedApps = true)
     {
         string cleanSender = NormalizeSender(sender);
         string cleanText = (text ?? string.Empty).Trim();
@@ -129,7 +129,7 @@ internal static class CrewChatBus
         MessagesChanged?.Invoke();
 
         // If the chat mentions needing a desktop app (and isn't a system notice), auto-stage that app into the PiP window!
-        if (!cleanSender.Equals("System", StringComparison.OrdinalIgnoreCase))
+        if (stageMentionedApps && !cleanSender.Equals("System", StringComparison.OrdinalIgnoreCase))
             TryAutoStageMentionedApp(cleanText);
 
         return msg;
@@ -295,8 +295,6 @@ internal static class CrewChatBus
             psi.ArgumentList.Add("--skip-git-repo-check");
             psi.ArgumentList.Add("--sandbox");
             psi.ArgumentList.Add("read-only");
-            psi.ArgumentList.Add("-m");
-            psi.ArgumentList.Add("gpt-6.1-sol");
             psi.ArgumentList.Add("-C");
             psi.ArgumentList.Add(workDir);
             psi.ArgumentList.Add("-o");
@@ -329,6 +327,14 @@ internal static class CrewChatBus
             string stderr = await stderrTask;
             string replyText = File.Exists(outFile) ? (await File.ReadAllTextAsync(outFile, Encoding.UTF8)).Trim() : "";
             try { if (File.Exists(outFile)) File.Delete(outFile); } catch { }
+
+            if (proc.ExitCode != 0)
+            {
+                string error = string.IsNullOrWhiteSpace(stderr) ? $"Codex 退出码 {proc.ExitCode}" : ExtractLastNonEmptyText(stderr);
+                if (error.Length > 240) error = error[..240] + "…";
+                TaskProgressTracker.Finish(taskId, false, "GPT 回复失败");
+                return (false, $"GPT 回复失败：{error}", null);
+            }
 
             if (string.IsNullOrWhiteSpace(replyText))
                 replyText = ExtractLastNonEmptyText(stdout);
@@ -378,7 +384,7 @@ internal static class CrewChatBus
         return null;
     }
 
-    private static async Task<string?> TryCallDeepSeekApiDirectAsync(string prompt)
+    private static async Task<string?> TryCallDeepSeekApiDirectAsync(string prompt, int maxTokens = 260, CancellationToken ct = default)
     {
         string? key = ResolveDeepSeekApiKey();
         if (string.IsNullOrWhiteSpace(key)) return null;
@@ -388,7 +394,7 @@ internal static class CrewChatBus
             {
                 model = "deepseek-chat",
                 messages = new[] { new { role = "user", content = prompt } },
-                max_tokens = 260,
+                max_tokens = maxTokens,
                 temperature = 0.7
             };
             using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.deepseek.com/chat/completions")
@@ -396,9 +402,9 @@ internal static class CrewChatBus
                 Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
             };
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-            using var resp = await FastApiHttp.SendAsync(req);
+            using var resp = await FastApiHttp.SendAsync(req, ct);
             if (!resp.IsSuccessStatusCode) return null;
-            string json = await resp.Content.ReadAsStringAsync();
+            string json = await resp.Content.ReadAsStringAsync(ct);
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.TryGetProperty("choices", out var choices) && choices.GetArrayLength() > 0)
             {
@@ -409,6 +415,47 @@ internal static class CrewChatBus
         }
         catch { }
         return null;
+    }
+
+    private static async Task<string?> RunDeepSeekHarnessAsync(string prompt, string workDir, CancellationToken ct)
+    {
+        string? dshJs = FindDshJs();
+        if (dshJs is null) return null;
+        using var process = Process.Start(CreateDeepSeekHarnessStartInfo(dshJs, prompt, workDir));
+        if (process is null) return null;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        try
+        {
+            await process.WaitForExitAsync(ct);
+            await stderr;
+            return process.ExitCode == 0 ? (await stdout).Trim() : null;
+        }
+        finally
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+        }
+    }
+
+    private static ProcessStartInfo CreateDeepSeekHarnessStartInfo(string dshJs, string prompt, string workDir)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "node",
+            WorkingDirectory = workDir,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.ArgumentList.Add(dshJs);
+        psi.ArgumentList.Add("--profile");
+        psi.ArgumentList.Add("headless");
+        psi.ArgumentList.Add(prompt);
+
+        return psi;
     }
 
     public static async Task<(bool ok, string message, CrewChatMessage? reply)> SummonDeepSeekAsync(string? instruction = null)
@@ -456,23 +503,7 @@ internal static class CrewChatBus
                 ? _activeWorkspace.TrimEnd('\\', '/')
                 : AppContext.BaseDirectory.TrimEnd('\\', '/');
 
-            var psi = new ProcessStartInfo
-            {
-                FileName = "node",
-                WorkingDirectory = workDir,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
-            };
-            psi.ArgumentList.Add(dshJs);
-            psi.ArgumentList.Add("--profile");
-            psi.ArgumentList.Add("headless");
-            psi.ArgumentList.Add(prompt);
-
-            using var proc = Process.Start(psi);
+            using var proc = Process.Start(CreateDeepSeekHarnessStartInfo(dshJs, prompt, workDir));
             if (proc is null)
             {
                 TaskProgressTracker.Finish(taskId, false, "启动 dsh 失败");

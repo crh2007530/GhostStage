@@ -212,14 +212,20 @@ internal sealed class StageManager : IDisposable
         return _staged.Values.OrderBy(x => x.StagedAtUtc).ToList();
     }
 
-    public (bool ok, string message, StagedWindow? window) StageWindow(IntPtr hwnd)
+    public (bool ok, string message, StagedWindow? window) StageWindow(IntPtr hwnd, bool showHidden = false)
     {
         PruneDeadWindows();
         if (hwnd == IntPtr.Zero || !Win32.IsWindow(hwnd))
             return (false, "Invalid window handle.", null);
 
         if (_staged.TryGetValue(hwnd, out var existing))
+        {
+            if (showHidden && !Win32.IsWindowVisible(hwnd) && !Win32.SetWindowPos(
+                hwnd, Win32.HWND_BOTTOM, existing.StagedPosition.X, existing.StagedPosition.Y,
+                0, 0, Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW))
+                return (false, "Could not re-show the managed window on the background stage.", existing);
             return (true, "Window is already staged.", existing);
+        }
 
         var (pid, procName) = Win32.GetProcessInfo(hwnd);
         if (pid == _ownPid)
@@ -272,14 +278,19 @@ internal sealed class StageManager : IDisposable
         long newExStyle = (origExStyle.ToInt64() | Win32.WS_EX_TOOLWINDOW) & ~Win32.WS_EX_APPWINDOW;
         Win32.SetWindowLongPtr64(hwnd, Win32.GWL_EXSTYLE, new IntPtr(newExStyle));
 
-        Win32.SetWindowPos(
+        bool moved = Win32.SetWindowPos(
             hwnd,
             Win32.HWND_BOTTOM,
             stageX,
             stageY,
             0,
             0,
-            Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED);
+            Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED | (showHidden ? Win32.SWP_SHOWWINDOW : 0));
+        if (!moved && showHidden)
+        {
+            Win32.SetWindowLongPtr64(hwnd, Win32.GWL_EXSTYLE, origExStyle);
+            return (false, "Could not show the prepared window on the background stage.", null);
+        }
 
         var staged = new StagedWindow
         {
@@ -296,11 +307,11 @@ internal sealed class StageManager : IDisposable
         RecoveryStore.Save(_staged.Values);
 
         // Restore focus back to previous user foreground window if staging stole it
-        if (_lastUserForeground != IntPtr.Zero &&
-            _lastUserForeground != hwnd &&
-            Win32.IsWindow(_lastUserForeground))
+        if (currentFg != IntPtr.Zero && currentFg != hwnd &&
+            Win32.GetForegroundWindow() == hwnd &&
+            IsEligibleUserForeground(currentFg) && Win32.IsWindow(currentFg))
         {
-            Win32.ForceRestoreForeground(_lastUserForeground);
+            Win32.ForceRestoreForeground(currentFg);
         }
 
         Log($"Staged window '{title}' (0x{hwnd.ToInt64():X}) -> ({stageX}, {stageY}) [{stageArea}].");
@@ -376,7 +387,17 @@ internal sealed class StageManager : IDisposable
         int height = Math.Clamp(rect.Height, 1, 4320);
         if (width <= 1 || height <= 1) return null;
 
-        var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        int renderWidth = width;
+        int renderHeight = height;
+        if (Win32.GetProcessInfo(hwnd).processName.Equals("PDS", StringComparison.OrdinalIgnoreCase) &&
+            Win32.TryGetNativeWindowRect(hwnd, out var nativeRect))
+        {
+            // Proteus renders its entire system-DPI surface even on a monitor with a different DPI.
+            renderWidth = Math.Clamp(nativeRect.Width, 1, 7680);
+            renderHeight = Math.Clamp(nativeRect.Height, 1, 4320);
+        }
+
+        var bmp = new Bitmap(renderWidth, renderHeight, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
         {
             IntPtr hdc = g.GetHdc();
@@ -392,6 +413,12 @@ internal sealed class StageManager : IDisposable
             {
                 g.ReleaseHdc(hdc);
             }
+        }
+
+        if (renderWidth != width || renderHeight != height)
+        {
+            using var nativeBitmap = bmp;
+            bmp = new Bitmap(nativeBitmap, width, height);
         }
 
         if (cropDwmShadow &&
@@ -412,13 +439,23 @@ internal sealed class StageManager : IDisposable
         return bmp;
     }
 
-    public byte[]? CaptureWindowPng(IntPtr hwnd)
+    public byte[]? CaptureWindowPng(IntPtr hwnd, bool rejectBlackFrame = false)
     {
         using var bmp = CaptureWindowBitmap(hwnd);
-        if (bmp is null) return null;
+        if (bmp is null || (rejectBlackFrame && IsBlackFrame(bmp))) return null;
         using var ms = new MemoryStream();
         bmp.Save(ms, ImageFormat.Png);
         return ms.ToArray();
+    }
+
+    private static bool IsBlackFrame(Bitmap bitmap)
+    {
+        for (int y = 0; y < bitmap.Height; y += Math.Max(1, bitmap.Height / 32))
+        for (int x = 0; x < bitmap.Width; x += Math.Max(1, bitmap.Width / 32))
+        {
+            if ((bitmap.GetPixel(x, y).ToArgb() & 0x00ffffff) != 0) return false;
+        }
+        return true;
     }
 
     public void PruneDeadWindows()
