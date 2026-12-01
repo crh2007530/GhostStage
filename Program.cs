@@ -9,6 +9,11 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.FirstOrDefault() == "--background-action-json")
+        {
+            Environment.ExitCode = BackgroundActionCli.Run(args);
+            return;
+        }
         if (args.FirstOrDefault() == "--verify-multisim-package")
         {
             Environment.ExitCode = MultisimPackageCheck.RunAsync(args).GetAwaiter().GetResult();

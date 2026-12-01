@@ -9,9 +9,38 @@ $base    = "http://127.0.0.1:$port"
 $tmpDir  = Join-Path $env:TEMP ("ghoststage_verify_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Path $tmpDir | Out-Null
 
+$csprojPath = Join-Path $root "GhostStage.csproj"
+[xml]$csproj = Get-Content -Path $csprojPath -Raw -Encoding UTF8
+$expectedVersion = ($csproj.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
+$expectedFileVersion = ($csproj.Project.PropertyGroup.FileVersion | Where-Object { $_ } | Select-Object -First 1)
+$expectedVersion = if ([string]::IsNullOrWhiteSpace($expectedVersion)) { "3.3.0" } else { $expectedVersion.Trim() }
+$expectedFileVersion = if ([string]::IsNullOrWhiteSpace($expectedFileVersion)) { "$expectedVersion.0" } else { $expectedFileVersion.Trim() }
+
+$script:authHeaders = @{}
+function Resolve-AuthHeaders($health) {
+    if ($health -and $health.PSObject.Properties["authRequired"] -and -not $health.authRequired) {
+        return @{}
+    }
+    $token = $env:GHOSTSTAGE_AUTH_TOKEN
+    if ([string]::IsNullOrWhiteSpace($token)) {
+        $tokenPath = Join-Path $env:LOCALAPPDATA "GhostStage\auth.token"
+        if (Test-Path $tokenPath) {
+            $token = (Get-Content -Path $tokenPath -Raw -Encoding UTF8).Trim()
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($token)) {
+        return @{ Authorization = "Bearer $token" }
+    }
+    return @{}
+}
+
+function Get-Json($path) {
+    return Invoke-RestMethod "$base$path" -Method Get -Headers $script:authHeaders
+}
+
 function Post-Json($path, $obj) {
     $bytes = [Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Compress -Depth 6))
-    return Invoke-RestMethod "$base$path" -Method Post -ContentType "application/json; charset=utf-8" -Body $bytes
+    return Invoke-RestMethod "$base$path" -Method Post -Headers $script:authHeaders -ContentType "application/json; charset=utf-8" -Body $bytes
 }
 
 $results = [System.Collections.Generic.List[object]]::new()
@@ -30,9 +59,10 @@ try {
     # 1. Version & Security Baseline
     $fv = (Get-Item $exe).VersionInfo.FileVersion
     $h  = Invoke-RestMethod "$base/health"
+    $script:authHeaders = Resolve-AuthHeaders $h
     $mi = Post-Json "/mcp" @{ jsonrpc="2.0"; id=1; method="initialize"; params=@{} }
-    $verOk = ($fv -eq "2.3.0.0" -and $h.version -eq "2.3.0" -and $mi.result.serverInfo.version -eq "2.3.0")
-    Record "1. Version Unified" $verOk "EXE=$fv, /health=$($h.version), MCP=$($mi.result.serverInfo.version)"
+    $verOk = ($fv -eq $expectedFileVersion -and $h.version -eq $expectedVersion -and $mi.result.serverInfo.version -eq $expectedVersion)
+    Record "1. Version Unified" $verOk "EXE=$fv, /health=$($h.version), MCP=$($mi.result.serverInfo.version) (expected $expectedVersion)"
 
     $csrf403 = $false
     try { Invoke-RestMethod "$base/health" -Headers @{ Origin="https://evil.example.com" } | Out-Null }
@@ -40,7 +70,15 @@ try {
     $ps403 = $false
     try { Post-Json "/photoshop" @{ script="alert(1)" } | Out-Null }
     catch { if ($_.Exception.Response.StatusCode.value__ -eq 403) { $ps403 = $true } }
-    Record "2. CSRF & Attack Surface" ($csrf403 -and $ps403) "Cross-Origin=403, /photoshop=403"
+    $authGateOk = $true
+    $authDetail = "Auth=off"
+    if ($h.authRequired) {
+        $authGateOk = $false
+        try { Invoke-RestMethod "$base/windows" | Out-Null }
+        catch { if ($_.Exception.Response.StatusCode.value__ -eq 401) { $authGateOk = $true } }
+        $authDetail = "Bearer401=$authGateOk"
+    }
+    Record "2. CSRF & Attack Surface" ($csrf403 -and $ps403 -and $authGateOk) "Cross-Origin=403, /photoshop=403, $authDetail"
 
     # 2. Chrome CDP + Strict Tab Binding
     $arenaUri = "file:///" + ((Join-Path $root "Tests\fruit_ninja_arena.html") -replace '\\','/')
@@ -63,9 +101,9 @@ try {
     $xlsx = Join-Path $tmpDir "verify_excel.xlsx"
     $pdf  = Join-Path $tmpDir "verify_excel.pdf"
 
-    $wCreate = Post-Json "/wps/word" @{ action="create_and_write"; filePath=$docx; text="GhostStage v2.3.0 E2E Verified" }
+    $wCreate = Post-Json "/wps/word" @{ action="create_and_write"; filePath=$docx; text="GhostStage v$expectedVersion E2E Verified" }
     $wRead   = Post-Json "/wps/word" @{ action="read_text"; filePath=$docx }
-    $wordOk  = $wCreate.ok -and ($wRead.text -like "*GhostStage v2.3.0 E2E Verified*")
+    $wordOk  = $wCreate.ok -and ($wRead.text -like "*GhostStage v$expectedVersion E2E Verified*")
     Record "5. WPS Word COM Read-Back" $wordOk "channel=$($wCreate.channel), fileSize=$((Get-Item $docx).Length)B"
 
     $null = Post-Json "/wps/excel" @{ action="create_and_write"; filePath=$xlsx; cell="A1"; value="V1_ORIGINAL" }
@@ -73,9 +111,12 @@ try {
     $exp  = Post-Json "/wps/excel" @{ action="export_pdf"; filePath=$xlsx; exportPdfPath=$pdf }
     $pdfOk = $exp.ok -and (Test-Path $pdf) -and ((Get-Item $pdf).Length -gt 1000)
 
-    $bks = (Invoke-RestMethod "$base/backups").backups | Where-Object { $_.originalPath -eq $xlsx }
+    $bks = (Get-Json "/backups").backups | Where-Object { $_.originalPath -eq $xlsx }
     $latestBk = $bks | Select-Object -First 1
-    $rest = Post-Json "/backups/restore" @{ backupId=$latestBk.id }
+    if (-not $latestBk -or [string]::IsNullOrWhiteSpace($latestBk.backupId)) {
+        throw "No backupId found for '$xlsx'; aborting restore to avoid restoring global latest backup."
+    }
+    $rest = Post-Json "/backups/restore" @{ backupId=$latestBk.backupId }
     $afterRestore = Post-Json "/wps/excel" @{ action="read_cell"; filePath=$xlsx; cell="A1" }
     $excelOk = $pdfOk -and $rest.ok -and ($afterRestore.value -eq "V1_ORIGINAL")
     Record "6. WPS Excel + PDF + TimeMachine" $excelOk "pdfSize=$((Get-Item $pdf).Length)B, restoredA1='$($afterRestore.value)'"
@@ -124,7 +165,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     $targetWin = $null
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 300
-        $targetWin = (Invoke-RestMethod "$base/windows").windows | Where-Object { $_.title -eq "GhostStage_OCR_Verify_23" } | Select-Object -First 1
+        $targetWin = (Get-Json "/windows").windows | Where-Object { $_.title -eq "GhostStage_OCR_Verify_23" } | Select-Object -First 1
         if ($targetWin) { break }
     }
     $null = Post-Json "/stage" @{ hwnd = [long]$targetWin.hwnd }
@@ -152,7 +193,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     Record "10. Unified Panic Stop & Local Unlock" ($blockedAll -and $mcpBlocked -and $unlock403) "REST=423, MCP=isError, HTTPUnlock=403"
 
     Write-Host "`n============================================================" -ForegroundColor Green
-    Write-Host "  ALL 10/10 GHOSTSTAGE v2.3.0 E2E CHECKS PASSED!" -ForegroundColor Green
+    Write-Host "  ALL 10/10 GHOSTSTAGE v$expectedVersion E2E CHECKS PASSED!" -ForegroundColor Green
     Write-Host "============================================================" -ForegroundColor Green
 }
 finally {

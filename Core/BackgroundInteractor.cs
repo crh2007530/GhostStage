@@ -237,7 +237,7 @@ internal static class BackgroundInteractor
         string? nameContains,
         string? automationId,
         bool requireValuePattern = false,
-        int maxDepth = 6)
+        int maxDepth = 24)
     {
         AutomationElement root;
         try { root = AutomationElement.FromHandle(hwnd); }
@@ -245,8 +245,12 @@ internal static class BackgroundInteractor
 
         var queue = new Queue<(AutomationElement el, int depth)>();
         queue.Enqueue((root, 0));
+        const int maxNodes = 4096;
+        int visited = 0;
 
-        while (queue.Count > 0)
+        // Mini-program buttons live below nested Chromium document containers.
+        // Bound the total traversal as well as depth so a missing selector is cheap.
+        while (queue.Count > 0 && visited++ < maxNodes)
         {
             var (curEl, depth) = queue.Dequeue();
             try
@@ -271,7 +275,7 @@ internal static class BackgroundInteractor
                 {
                     var walker = TreeWalker.ControlViewWalker;
                     var child = walker.GetFirstChild(curEl);
-                    while (child is not null)
+                    while (child is not null && visited + queue.Count < maxNodes)
                     {
                         queue.Enqueue((child, depth + 1));
                         child = walker.GetNextSibling(child);
