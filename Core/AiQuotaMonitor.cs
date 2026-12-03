@@ -43,6 +43,11 @@ internal static class AiQuotaMonitor
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(6) };
 
+    // DeepSeek is reached directly, never through the system proxy: Clash/Verge style proxy rules drop the
+    // api.deepseek.com connection mid-handshake ("Received an unexpected EOF or 0 bytes from the transport
+    // stream"), which is what used to turn the pill into "离线 / 钱包连不上" even with a healthy wallet.
+    private static readonly HttpClient DirectHttp = CreateDirectHttpClient();
+
     // Local Antigravity calls: never follow redirects (the CSRF header must not be replayed cross-origin),
     // never use a proxy, and stay short so a hung language server can't stall the refresh loop.
     private static readonly HttpClient LocalHttp = CreateLocalHttpClient();
@@ -97,6 +102,17 @@ internal static class AiQuotaMonitor
         });
     }
 
+    private static HttpClient CreateDirectHttpClient()
+    {
+        var handler = new HttpClientHandler
+        {
+            UseProxy = false,
+            Proxy = null,
+            UseCookies = false
+        };
+        return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(6) };
+    }
+
     private static HttpClient CreateLocalHttpClient()
     {
         var handler = new HttpClientHandler
@@ -130,9 +146,9 @@ internal static class AiQuotaMonitor
             if (string.IsNullOrWhiteSpace(key))
                 return new("DeepSeek", "未配 Key", "白嫖待机中", 0, "low", "no-key", now);
 
-            using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.deepseek.com/user/balance");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-            using var resp = await Http.SendAsync(req);
+            using var resp = await SendDeepSeekRequestAsync(key);
+            if (resp is null)
+                return new("DeepSeek", "离线", LastDeepSeekFailure, 0, "low", "error", now);
             if (!resp.IsSuccessStatusCode)
                 return new("DeepSeek", "查询失败", "钱包上锁了", 0, "low", "deepseek-api", now);
 
@@ -158,7 +174,60 @@ internal static class AiQuotaMonitor
             }
         }
         catch { }
-        return new("DeepSeek", "离线", "钱包连不上", 0, "low", "error", now);
+        return new("DeepSeek", "离线", LastDeepSeekFailure, 0, "low", "error", now);
+    }
+
+    private const string DeepSeekBalanceUrl = "https://api.deepseek.com/user/balance";
+
+    private static string _lastDeepSeekFailure = "钱包连不上";
+
+    /// <summary>Short, honest reason shown under the DeepSeek pill when the balance call fails.</summary>
+    private static string LastDeepSeekFailure => _lastDeepSeekFailure;
+
+    /// <summary>
+    /// Balance request order: direct first (no system proxy), then the proxied client.
+    /// A Clash/Verge style proxy silently kills the api.deepseek.com TLS handshake
+    /// ("Received an unexpected EOF or 0 bytes from the transport stream"), which is exactly what made the
+    /// pill show 离线/钱包连不上 while the wallet itself was fine — so the direct path must always win.
+    /// </summary>
+    private static async Task<HttpResponseMessage?> SendDeepSeekRequestAsync(string key)
+    {
+        try
+        {
+            using var direct = new HttpRequestMessage(HttpMethod.Get, DeepSeekBalanceUrl);
+            direct.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+            var resp = await DirectHttp.SendAsync(direct);
+            _lastDeepSeekFailure = "";
+            return resp;
+        }
+        catch (Exception directError)
+        {
+            _lastDeepSeekFailure = DescribeHttpFailure(directError);
+            try
+            {
+                using var proxied = new HttpRequestMessage(HttpMethod.Get, DeepSeekBalanceUrl);
+                proxied.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+                var resp = await Http.SendAsync(proxied);
+                _lastDeepSeekFailure = "";
+                return resp;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    private static string DescribeHttpFailure(Exception ex)
+    {
+        for (Exception? e = ex; e is not null; e = e.InnerException)
+        {
+            if (e is TaskCanceledException) return "请求超时";
+            if (e is System.Security.Authentication.AuthenticationException) return "TLS握手失败";
+            if (e.Message.Contains("unexpected EOF", StringComparison.OrdinalIgnoreCase)) return "代理掐连接";
+            if (e.Message.Contains("SSL", StringComparison.Ordinal)) return "TLS握手失败";
+        }
+        return "钱包连不上";
     }
 
     // ───────────────────────────── GPT / Codex ─────────────────────────────

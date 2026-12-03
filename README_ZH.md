@@ -4,9 +4,39 @@
 
 > **纯 .NET 9 原生零依赖（核心 DLL ~0.4 MB / 单文件 EXE ~25 MB）· 21 个 MCP 工具 · 8-bit 像素小队纸飞机群聊 + 三大 AI 实时额度条 · 声明式跨软件可验证闭环 `run_pipeline` · 原生 Android APK & 5G HTTPS 手机远程画中画 · 原子级 NTFS-ACL 鉴权 & 仅限本机解锁的急停锁**
 
-[English](README.md) | [简体中文](README_ZH.md) | [手机远程与工作流管道指南](docs/MOBILE_AND_PIPELINE.md) | [Android APK 构建](.github/workflows/android-apk.yml) | [当前能力评估](docs/CAPABILITY_REVIEW_ZH.md)
+[English](README.md) | [简体中文](README_ZH.md) | [**⬇️ 直接下载 v3.3.0 Windows 版（免安装）**](https://github.com/crh2007530/GhostStage/releases/latest) | [手机远程与工作流管道指南](docs/MOBILE_AND_PIPELINE.md) | [当前能力评估](docs/CAPABILITY_REVIEW_ZH.md)
 
 ---
+
+<p align="center">
+  <a href="https://github.com/crh2007530/GhostStage/releases/latest">
+    <img src="https://img.shields.io/badge/⬇_免费下载_GhostStage_v3.3.0-Win10%2F11_家庭版直装_(免虚拟机)-16A34A?style=for-the-badge" alt="下载 GhostStage v3.3.0"/>
+  </a>
+</p>
+
+<p align="center">
+  <img src="docs/assets/ghoststage-demo.gif" alt="GhostStage v3.3.0 零抢鼠标三AI并行实拍演示" width="760"/>
+  <br/>
+  <sub>100% 实拍：前台打靶甩枪 / 刷抖音，后台 Keil + Proteus 从空白 10 步手画 RC 电路出双频波形 + DeepSeek 记事本实时写出 6,757 字报告并导出 Word/PDF，物理鼠标被抢 0 次。（下方实时窗仅为演示放大，日常全程后台静默）</sub>
+</p>
+
+## 30 秒极速上手
+
+1. 前往 **[Releases 页面](https://github.com/crh2007530/GhostStage/releases/latest)** 下载 **`GhostStage-win-x64.zip`**（已内置完整运行时，**无需另装 .NET 9，无需虚拟机，Win10/11 家庭版直接运行**）。
+2. 解压到不含中文和空格的目录（如 `D:\GhostStage`），双击 **`GhostStage.exe`** 启动。
+   > **关于 Windows SmartScreen / 杀软提示说明**：因开源个人项目未购买商业代码签名证书，首次运行可能弹出“Windows 已保护你的电脑”，点击 **「更多信息」→「仍要运行」** 即可。Release 安装包均由公开 [GitHub Actions 工作流](.github/workflows/release.yml) 从仓库源码自动编译并附带 `SHA256SUMS.txt`，也欢迎直接拉取源码一行命令自行编译。
+3. 双击桌面右下角 **盾牌托盘图标** → 打开控制中心 → 点击 **「一键赋能本机 AI」**，自动识别并一键接入 **Antigravity、Codex、DeepSeek Harness、Cursor、Claude Desktop**。
+
+## 实测支持软件与能力边界（透明不画饼）
+
+| 软件 / 场景 | 支持状态 | 底层后台通道 | 说明 |
+| :--- | :---: | :--- | :--- |
+| **Chrome / Edge 网页自动化** | ✅ 极稳·0抢焦 | 持久 CDP 调试池 | 静默抓正文/填表/点击，完全不影响前台窗口 |
+| **WPS 文字 / 表格 / 导出 PDF** | ✅ 极稳·0抢焦 | 原生 COM + 文件时光机 | 100% 全量回读验真 + PDF 结构校验，改坏可一键回滚 |
+| **Keil uVision5 / SolidWorks** | ✅ 极稳·0抢焦 | 无头 CLI / 原生 COM | 真编译 `.hex` 与后台工程操控 |
+| **Proteus 8.17 / Multisim / 记事本** | ✅ 端到端实测通过 | UIA + 后台消息/私有光标 | 实测从空白工程 10 步搭建 RC 电路 + 1kHz/2kHz 双频示波器截图 |
+| **未知纯自绘 Win32 桌面软件** | ⚠️ 尽力适配 | Windows 原生离线 OCR + AppMap | 无 UIA 节点也能识字定位，但受 DPI 缩放与窗口版本影响 |
+| **带反作弊游戏 / 强焦点保护窗口** | ❌ 不支持 | 系统内核级限制 | 明确不绕过反作弊与系统安全保护机制 |
 
 让 **Codex (GPT)、反重力 (Antigravity)、DeepSeek Harness、Cursor、Claude Desktop** 在后台静默操控你本机已登录的任意软件、网页、WPS、SolidWorks、Keil/Proteus、甚至实时小游戏——**全程不抢物理鼠标、不覆盖剪贴板、不弹窗打断你干活**。
 

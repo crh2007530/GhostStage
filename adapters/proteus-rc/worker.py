@@ -291,6 +291,17 @@ class ProteusWindow:
         send(current, 0x0201, 1, point(local.x, local.y))
         send(current, 0x0202, 0, point(local.x, local.y))
 
+    def _emit_live(self, target_hwnd=None):
+        live_path = os.environ.get("GHOSTSTAGE_PROTEUS_LIVE_PNG")
+        if not live_path:
+            return
+        try:
+            tmp = Path(live_path + ".tmp.png")
+            capture(target_hwnd or self.root, tmp)
+            os.replace(tmp, live_path)
+        except Exception:
+            pass
+
     def choose_part(self, part):
         self.command(0xD0)
         picker = wait_for(lambda: self.window("QWidget", "Pick"), "device picker")
@@ -302,11 +313,13 @@ class ProteusWindow:
         for char in part:
             post(picker, 0x0102, ord(char), 1)
         time.sleep(0.85)
+        self._emit_live(picker)
         self.click(picker, 315, 76)
         time.sleep(0.22)
         post(picker, 0x0100, 0x0D)
         post(picker, 0x0101, 0x0D, 0xC0000001)
         wait_for(lambda: not user.IsWindowVisible(picker), "the committed part picker")
+        self._emit_live(self.root)
 
     def select(self, count, expected):
         def find_selector():
@@ -341,12 +354,14 @@ class ProteusWindow:
             self.move(x, y)
             self.click(self.canvas, x, y)
             time.sleep(0.35)
+            self._emit_live(self.root)
         if self.state[3] == previous:
             raise RuntimeError("No private cursor reads during the drawing step")
         post(self.canvas, 0x0100, 0x1B)
         post(self.canvas, 0x0101, 0x1B, 0xC0000001)
         time.sleep(0.45)
         self.command(0x0204)
+        self._emit_live(self.root)
 
     def configure(self, frequency):
         self.move(643, 540)
@@ -388,6 +403,7 @@ class ProteusWindow:
         scope = wait_for(lambda: self.window("QTool", "Digital Oscilloscope"), "interactive oscilloscope")
         time.sleep(2)
         image = capture(scope, destination)
+        self._emit_live(scope)
         self.command(0x0246)
         return image
 

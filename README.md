@@ -13,7 +13,19 @@
 [![Android APK](https://img.shields.io/badge/Android-Native%20Kotlin%20APK-3DDC84?logo=android)](.github/workflows/android-apk.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[English](README.md) | [简体中文](README_ZH.md) | [Mobile Remote & Pipeline Guide](docs/MOBILE_AND_PIPELINE.md) | [Capability review (中文)](docs/CAPABILITY_REVIEW_ZH.md)
+[English](README.md) | [简体中文](README_ZH.md) | [Download Latest Release (Win10/11 x64)](https://github.com/crh2007530/GhostStage/releases/latest) | [Mobile Remote & Pipeline Guide](docs/MOBILE_AND_PIPELINE.md) | [Capability review (中文)](docs/CAPABILITY_REVIEW_ZH.md)
+
+<br/>
+
+<a href="https://github.com/crh2007530/GhostStage/releases/latest">
+  <img src="https://img.shields.io/badge/⬇_Download_GhostStage_v3.3.0-Win10%2F11_Home_%26_Pro_(No_VM)-16A34A?style=for-the-badge" alt="Download GhostStage v3.3.0"/>
+</a>
+
+<br/><br/>
+
+![GhostStage v3.3.0 Live Demo — Zero Mouse Hijack Multi-AI Engineering](docs/assets/ghoststage-demo.gif)
+
+<sub>Real screen recording: foreground Aim Trainer &amp; Douyin at full speed while Antigravity (Keil uVision5), Codex/GPT (Proteus 8.17 blank-to-oscilloscope), and DeepSeek (6,757-char report in Notepad → Word/PDF) execute silently in the background with <strong>0 mouse hijacks</strong>. Bottom live panels are shown for demo visibility only.</sub>
 
 </div>
 
@@ -79,19 +91,31 @@ See **[docs/MOBILE_AND_PIPELINE.md](docs/MOBILE_AND_PIPELINE.md)** for architect
 
 ## Quick Start (30 Seconds)
 
-1. Download or build `GhostStage.exe` and double-click it.
+1. Download **`GhostStage-win-x64.zip`** from **[Releases](https://github.com/crh2007530/GhostStage/releases/latest)** (self-contained — **no .NET runtime install or VM required**), unzip to a clean path (e.g. `D:\GhostStage`), and double-click **`GhostStage.exe`**.
+   > **Windows SmartScreen Notice**: Because GhostStage is an unsigned open-source single-file executable, Windows SmartScreen may show *"Windows protected your PC"*. Click **More info → Run anyway**, verify `SHA256SUMS.txt` from our public [GitHub Actions release build](.github/workflows/release.yml), or compile from source in one command below.
 2. Double-click the **shield tray icon** → open **Control Center** → click **「一键赋能本机 AI」** to auto-detect and connect **Antigravity, OpenAI Codex, DeepSeek Harness, Cursor, and Claude Desktop** in one click.
 3. Or add manually to any MCP client:
    ```json
    {
      "mcpServers": {
        "ghoststage": {
-         "command": "E:/gemine output/GhostStage/dist/GhostStage.exe",
+         "command": "D:/GhostStage/GhostStage.exe",
          "args": ["--mcp-stdio"]
        }
      }
    }
    ```
+
+## Compatibility & Honest Boundaries
+
+| Category | Status | Backend Channel | Notes |
+| :--- | :---: | :--- | :--- |
+| **Chrome / Edge Web Automation** | ✅ Silent & Stable | Persistent CDP Pool | Full DOM extract/click/form fill with 0 focus steal |
+| **WPS Office (Word / Excel / PDF)** | ✅ Silent & Stable | Native COM + File Time Machine | 100% read-back & structural PDF verification |
+| **Keil uVision5 / SolidWorks** | ✅ Silent & Stable | Headless CLI / Native COM | Verified `.hex` build & CAD automation |
+| **Proteus 8.17 / Multisim / Notepad** | ✅ Verified E2E | UIA + Private Cursor / Message Injection | Tested blank RC circuit + 1kHz/2kHz scope capture |
+| **Unknown Custom-Drawn Win32 Apps** | ⚠️ Best-Effort | Windows Offline OCR + AppMap Cache | Works without UIA nodes; DPI/version sensitivity may apply |
+| **Anti-Cheat Games / Protected GPU UIs** | ❌ Not Supported | OS Kernel / Focus-Locked | Intentionally does not bypass anti-cheat or kernel protections |
 
 ### Global Hotkeys
 * `Ctrl + Alt + G` — Stage active window into invisible background stage (prefers secondary/virtual monitor)
