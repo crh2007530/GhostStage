@@ -1,81 +1,124 @@
-# GhostStage (v3.3.0) · 简体中文文档
+<div align="center">
 
-### 让 DeepSeek、Codex (GPT) 与 Antigravity 在 Windows 家庭版后台静默打工——**不抢鼠标、不装虚拟机、不吃 32G 内存。**
+# GhostStage
 
-> **纯 .NET 9 原生零依赖（核心 DLL ~0.4 MB / 单文件 EXE ~25 MB）· 21 个 MCP 工具 · 8-bit 像素小队纸飞机群聊 + 三大 AI 实时额度条 · 声明式跨软件可验证闭环 `run_pipeline` · 原生 Android APK & 5G HTTPS 手机远程画中画 · 原子级 NTFS-ACL 鉴权 & 仅限本机解锁的急停锁**
+### 让 Windows AI Agent 在后台静默操控软件，**彻底不抢你的鼠标和键盘（MCP）**。
 
-[English](README.md) | [简体中文](README_ZH.md) | [**⬇️ 直接下载 v3.3.0 Windows 版（免安装）**](https://github.com/crh2007530/GhostStage/releases/latest) | [手机远程与工作流管道指南](docs/MOBILE_AND_PIPELINE.md) | [当前能力评估](docs/CAPABILITY_REVIEW_ZH.md)
+在 **Windows 10/11 家庭版** 直接运行，免装虚拟机——你在前台打游戏、写代码、刷视频，AI 在后台静默操控桌面软件、浏览器和 Office/PDF。
+
+[![Windows 10/11 Home & Pro](https://img.shields.io/badge/Windows-10%2F11_家庭版_%26_专业版-0078D6?logo=windows)](#)
+[![.NET 9 Native](https://img.shields.io/badge/.NET-9.0_免虚拟机-512BD4?logo=dotnet)](#)
+[![MCP Server](https://img.shields.io/badge/MCP-Stdio_%26_HTTP-F59E0B)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+[English](README.md) | [简体中文](README_ZH.md) | [**⬇ 下载单文件 Release (Win x64)**](https://github.com/crh2007530/GhostStage/releases/latest)
+
+<br/>
+
+![GhostStage 实拍对比演示 — 前台打靶刷视频，后台小窗看 AI 静默干活](docs/assets/ghoststage-demo.gif)
+
+<sub><b>15 秒实拍对比：</b> 前台打靶甩枪 / 刷视频丝毫不卡，后台小窗实时预览 AI 静默操控 Keil、Proteus 与 Word/PDF —— <b>物理鼠标被抢 0 次</b>。</sub>
+
+</div>
 
 ---
 
-<p align="center">
-  <a href="https://github.com/crh2007530/GhostStage/releases/latest">
-    <img src="https://img.shields.io/badge/⬇_免费下载_GhostStage_v3.3.0-Win10%2F11_家庭版直装_(免虚拟机)-16A34A?style=for-the-badge" alt="下载 GhostStage v3.3.0"/>
-  </a>
-</p>
+## 30 秒极速接入
 
-<p align="center">
-  <img src="docs/assets/ghoststage-demo.gif" alt="GhostStage v3.3.0 零抢鼠标三AI并行实拍演示" width="760"/>
-  <br/>
-  <sub>100% 实拍：前台打靶甩枪 / 刷抖音，后台 Keil + Proteus 从空白 10 步手画 RC 电路出双频波形 + DeepSeek 记事本实时写出 6,757 字报告并导出 Word/PDF，物理鼠标被抢 0 次。（下方实时窗仅为演示放大，日常全程后台静默）</sub>
-</p>
+### 1. 下载单文件版（免安装）
+前往 [**Releases**](https://github.com/crh2007530/GhostStage/releases/latest) 下载 **`GhostStage-win-x64.zip`**（已内置完整运行时，**无需另装 .NET 或虚拟机**），解压到如 `D:\GhostStage`，双击运行 **`GhostStage.exe`**。
 
-## 30 秒极速上手
+> **提示**：开源未签名程序首次运行若弹 SmartScreen，点 **「更多信息」→「仍要运行」** 即可。双击托盘盾牌图标 → 点击 **「一键赋能本机 AI」** 可自动注入本机客户端；也可手动复制下方配置。
 
-1. 前往 **[Releases 页面](https://github.com/crh2007530/GhostStage/releases/latest)** 下载 **`GhostStage-win-x64.zip`**（已内置完整运行时，**无需另装 .NET 9，无需虚拟机，Win10/11 家庭版直接运行**）。
-2. 解压到不含中文和空格的目录（如 `D:\GhostStage`），双击 **`GhostStage.exe`** 启动。
-   > **关于 Windows SmartScreen / 杀软提示说明**：因开源个人项目未购买商业代码签名证书，首次运行可能弹出“Windows 已保护你的电脑”，点击 **「更多信息」→「仍要运行」** 即可。Release 安装包均由公开 [GitHub Actions 工作流](.github/workflows/release.yml) 从仓库源码自动编译并附带 `SHA256SUMS.txt`，也欢迎直接拉取源码一行命令自行编译。
-3. 双击桌面右下角 **盾牌托盘图标** → 打开控制中心 → 点击 **「一键赋能本机 AI」**，自动识别并一键接入 **Antigravity、Codex、DeepSeek Harness、Cursor、Claude Desktop**。
+### 2. 复制即用的 MCP 配置片段
 
-## 实测支持软件与能力边界（透明不画饼）
+<details open>
+<summary><b>Claude Desktop</b>（<code>%APPDATA%\Claude\claude_desktop_config.json</code>）</summary>
 
-| 软件 / 场景 | 支持状态 | 底层后台通道 | 说明 |
-| :--- | :---: | :--- | :--- |
-| **Chrome / Edge 网页自动化** | ✅ 极稳·0抢焦 | 持久 CDP 调试池 | 静默抓正文/填表/点击，完全不影响前台窗口 |
-| **WPS 文字 / 表格 / 导出 PDF** | ✅ 极稳·0抢焦 | 原生 COM + 文件时光机 | 100% 全量回读验真 + PDF 结构校验，改坏可一键回滚 |
-| **Keil uVision5 / SolidWorks** | ✅ 极稳·0抢焦 | 无头 CLI / 原生 COM | 真编译 `.hex` 与后台工程操控 |
-| **Proteus 8.17 / Multisim / 记事本** | ✅ 端到端实测通过 | UIA + 后台消息/私有光标 | 实测从空白工程 10 步搭建 RC 电路 + 1kHz/2kHz 双频示波器截图 |
-| **未知纯自绘 Win32 桌面软件** | ⚠️ 尽力适配 | Windows 原生离线 OCR + AppMap | 无 UIA 节点也能识字定位，但受 DPI 缩放与窗口版本影响 |
-| **带反作弊游戏 / 强焦点保护窗口** | ❌ 不支持 | 系统内核级限制 | 明确不绕过反作弊与系统安全保护机制 |
+```json
+{
+  "mcpServers": {
+    "ghoststage": {
+      "command": "D:/GhostStage/GhostStage.exe",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
+```
 
-让 **Codex (GPT)、反重力 (Antigravity)、DeepSeek Harness、Cursor、Claude Desktop** 在后台静默操控你本机已登录的任意软件、网页、WPS、SolidWorks、Keil/Proteus、甚至实时小游戏——**全程不抢物理鼠标、不覆盖剪贴板、不弹窗打断你干活**。
+</details>
 
-## v3.3.0 核心亮点
+<details open>
+<summary><b>Cursor</b>（<code>%USERPROFILE%\.cursor\mcp.json</code>）</summary>
 
-1. **企业级本地零信任安全底座**：
-   * **默认本地 Bearer 鉴权（`401`）**：启动时在 `%LocalAppData%\GhostStage\auth.token` 生成随机会话密钥，并通过 **原子级当前用户独占 NTFS ACL** 写入（禁用权限继承，拒绝不安全的明文降级写入）。除 `/health` 外所有接口均强制校验 `Authorization: Bearer <token>`。
-   * **跨源 CSRF 防护（`403`）**：拦截一切来自外部网页域名的非本地 `Origin` 请求。
-   * **统一急停锁（`423`，仅限本机解锁）**：按下 `Ctrl + Alt + Esc`、托盘急停或调用 `POST /panic` 后，立刻停止反射引擎、召回后台窗口、运行中管道步间实时截断，并锁死全部写操作 HTTP 接口（`423`）与写操作 MCP 工具；**仅允许本机 UI/托盘人工解锁**，杜绝远程绕过。
-2. **通用声明式 `run_pipeline` 跨软件验证闭环**：
-   * 同时支持 **自定义声明式 `steps: [...]` 数组**（`browser_extract` / `wps_excel_write_verify` / `wps_word_write_verify` / `wps_export_pdf_verify` / `keil_build`，支持 `{{title}}`/`{{body}}` 模板变量）与 **3 条内置旗舰闭环**（`web_to_excel_pdf`、`web_to_word_pdf`、`keil_to_word_pdf`）。
-   * 全程开启 **20ms 前台切窗/光标/剪贴板零容忍遥测**、**100% 全量单元格/正文回读验真**与 **PDF 结构级验真**（校验 `%PDF-`、`xref`/`startxref`、`/Type /Page` 对象及二进制流）。
-3. **8-bit PixelCrew 像素小队 HUD（`Ctrl + Alt + B` / `Ctrl + Alt + C`）**：
-   * 桌面悬浮像素小队实时展示 **DeepSeek、GPT、Antigravity** 工作状态与 **实时额度/燃料条**（`AiQuotaMonitor`）。
-   * 内置 **纸飞机 3-AI 圆桌群聊抽屉**（配合 `crew_chat` MCP 工具），三大 AI 在像素小人之间抛物线飞递纸飞机协作讨论。
-4. **可选手机远程 PWA（默认关闭，`:18924` 端口）**：
-   * **局域网模式**：仅绑定检测到的单一局域网 IPv4 网卡。
-   * **Cloudflare 5G HTTPS 隧道**：本地仅监听 `127.0.0.1:18924`，通过 `cloudflared` 自动拉起端到端 HTTPS 公网隧道，出门 5G 秒连。
-   * **Tailscale 永久 5G 模式**：绑定 Tailscale 虚拟网卡并持久化独立手机密钥，重启电脑地址与密钥均不变，手机浏览器「添加到主屏幕」即变全屏 App。
-5. **任意陌生软件突破 + 双脑架构 + 四合一后台通道**：
-   * **UIA + Windows 原生离线 OCR + AppMap 缓存**：0 UIA 节点的纯自绘软件也能离线识字建图并毫秒级复用。
-   * **System 1 视觉反射引擎**：`~2ms/帧` 本地高速执行（如 `fruit_ninja` 避炸弹、`watch_color` 变绿秒点），0 云端 Token。
-   * **四合一后台直连**：Chrome/Edge 持久 CDP + WPS COM + SolidWorks COM + Keil 无头编译 / Proteus 后台仿真，配套 **文件时光机** 一键还原。
+```json
+{
+  "mcpServers": {
+    "ghoststage": {
+      "command": "D:/GhostStage/GhostStage.exe",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
+```
 
-👉 详细架构图、自定义 `run_pipeline` JSON 复制即用示例与手机远程配置步骤，请参阅 **[docs/MOBILE_AND_PIPELINE.md](docs/MOBILE_AND_PIPELINE.md)**。
+</details>
+
+<details open>
+<summary><b>Antigravity（反重力）</b>（<code>%USERPROFILE%\.gemini\antigravity\mcp_config.json</code>）</summary>
+
+```json
+{
+  "mcpServers": {
+    "ghoststage": {
+      "command": "D:/GhostStage/GhostStage.exe",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
+```
+
+</details>
+
+*（将 `D:/GhostStage/GhostStage.exe` 替换为你实际解压路径，并保持 `GhostStage.exe` 在系统托盘运行即可。）*
+
+---
+
+## 核心优势对比
+
+| 特性 | 前台桌面 Agent | 虚拟机 / Microsoft UFO² | **GhostStage** |
+| :--- | :---: | :---: | :---: |
+| **支持 Windows 10/11 家庭版** | ✅ | ❌（需专业版 + 32G 内存） | **✅ 原生 .NET 9（免虚拟机）** |
+| **不抢物理鼠标与键盘** | ❌ 抢占光标 | ✅ | **✅ 后台舞台 + 焦点防火墙** |
+| **直接复用已登录的本机软件** | ✅ | ❌ 需在虚拟机重装重登 | **✅ 直连桌面 / CDP / COM** |
+| **本地鉴权与急停锁** | ⚠️ 裸奔 | ⚠️ 本地 | **✅ NTFS-ACL Bearer (`401`) + 急停锁 (`423`)** |
+
+---
 
 ## 全局快捷键
-* `Ctrl + Alt + G`：送当前窗口入后台舞台（有副屏优先放副屏）
-* `Ctrl + Alt + R`：一键召回主屏
-* `Ctrl + Alt + P`：开关画中画预览窗（可拖拽移动与右下角拉大缩小）
-* `Ctrl + Alt + B`：开关 8-bit PixelCrew 像素 AI 小队悬浮窗
-* `Ctrl + Alt + C`：展开/收起像素内嵌 3-AI 纸飞机群聊抽屉
-* `Ctrl + Alt + Esc`：全局紧急急停（触发 `423` 全链路锁死，仅限本机解锁）
 
-## 21 个内置 MCP 工具
+* `Ctrl + Alt + G`：送当前窗口进入不可见后台舞台
+* `Ctrl + Alt + P`：开关画中画小窗（不抢焦点，实时看 AI 后台干活）
+* `Ctrl + Alt + R`：一键召回最近送入后台的窗口
+* `Ctrl + Alt + Esc`：**全局紧急急停**（立即中止操控、召回窗口并锁死写接口）
+
+---
+
+<details>
+<summary><b>更多进阶能力、21 个 MCP 工具与手机 5G 远程（点击展开）</b></summary>
+
+### 进阶亮点
+* **跨软件验证闭环 `run_pipeline`**：支持声明式 JSON 流程与 3 条内置闭环（`web_to_excel_pdf`、`web_to_word_pdf`、`keil_to_word_pdf`），带全量回读验真、PDF 结构校验与 20ms 防抢焦遥测。
+* **纯自绘软件兜底 + 本地反射**：内置 Windows 离线 OCR + `AppMap` 缓存与 `~2ms/帧` 视觉反射引擎（`reflex_engine`）。
+* **PixelCrew 像素群聊 & 手机 5G 远程**：`Ctrl + Alt + B` / `C` 打开 3-AI 群聊与额度条；支持局域网与 5G 公网自愈遥控（详见 [docs/MOBILE_AND_PIPELINE.md](docs/MOBILE_AND_PIPELINE.md)）。
+
+### 21 个内置 MCP 工具
 `list_windows` · `stage_window` · `recall_window` · `inspect_window_uia` · `act_window` · `fast_act` · `computer_use` · `capture_staged_window` · `get_firewall_stats` · `smart_dispatch` · `browser_cdp` · `wps_excel` · `wps_word` · `solidworks` · `keil_build` · `proteus_control` · `reflex_engine` · `file_time_machine` · `task_progress` · `crew_chat` · `run_pipeline`
 
-## 从源码构建
+### 从源码构建
 ```powershell
 dotnet build GhostStage.csproj
 dotnet publish GhostStage.csproj -c Release -r win-x64 --no-self-contained -p:PublishSingleFile=true -o dist
 ```
+
+</details>
